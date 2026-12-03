@@ -42,11 +42,11 @@ class SharpLCD:
         self._bpl = width // 8          # data bytes per line
         self._lw = self._bpl + 2        # address + data + trailer
 
-        # MONO_HMSB: bit 0 of each byte is the leftmost pixel, which is what
+        # MONO_HLSB: bit 0 of each byte is the leftmost pixel, which is what
         # an LSB-first SPI transmits first.
         self._buf = bytearray(self._bpl * height)
         self._mvbuf = memoryview(self._buf)
-        self.fb = framebuf.FrameBuffer(self._buf, width, height, framebuf.MONO_HMSB)
+        self.fb = framebuf.FrameBuffer(self._buf, width, height, framebuf.MONO_HLSB)
 
         self._rev = None
         if not lsb_first:
@@ -193,7 +193,10 @@ class SharpLCD:
             if n > len(self._glyph):
                 self._glyph = bytearray(n)
             self._glyph[:n] = glyph
-            g = framebuf.FrameBuffer(self._glyph, w, h, framebuf.MONO_HLSB)
+            # font_to_py pads each row to a whole byte, so the stride must be too
+            # font_to_py: MSB is the leftmost pixel unless the font is reversed
+            gfmt = framebuf.MONO_HLSB if font.reverse() else framebuf.MONO_HMSB
+            g = framebuf.FrameBuffer(self._glyph, w, h, gfmt, (w + 7) & ~7)
             self.fb.blit(g, x, y, 0, pal)
             x += w
         return x
@@ -214,7 +217,7 @@ class SharpLCD:
 def test(lcd=None, confirm=False):
     """Clear, draw border + text (both fonts) + stripes, then invert.
 
-    Needs visual confirmation; pass confirm=False to skip the prompt.
+    Needs visual confirmation; pass confirm=True to be prompted for it.
     If lcd is None, one is built from pinmap and powered off afterwards.
     """
     from drivers import roboto_slab_small, roboto_slab_large
@@ -224,9 +227,10 @@ def test(lcd=None, confirm=False):
         if own:
             from machine import SPI
             import pinmap
+            # miso=None: omitted, SPI(2) on the S3 claims GPIO37 (octal PSRAM)
             spi = SPI(pinmap.LCD_SPI_ID, baudrate=2_000_000, polarity=0, phase=0,
                       bits=8, firstbit=SPI.LSB, sck=Pin(pinmap.LCD_SCK),
-                      mosi=Pin(pinmap.LCD_MOSI))
+                      mosi=Pin(pinmap.LCD_MOSI), miso=None)
             lcd = SharpLCD(spi, pinmap.LCD_CS, pinmap.LCD_DISP, pinmap.LCD_EXTCOMIN,
                            pinmap.LCD_WIDTH, pinmap.LCD_HEIGHT)
         lcd.start_vcom_timer(1)

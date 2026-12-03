@@ -57,10 +57,12 @@ def _test_one(name, pin, freq):
 def test(pin=None, freq=None):
     """Blink x3 then ramp 0->100->0 on the main and backup backlights.
 
-    Needs visual confirmation; pass confirm=False to skip prompts.
-    If pin is given, only that pin is tested.
+    Needs visual confirmation (watch the LEDs).
+    If pin is given, only that pin is tested. freq defaults to
+    pinmap.BACKLIGHT_PWM_FREQ.
     """
-    freq = pinmap.BACKLIGHT_PWM_FREQ
+    if freq is None:
+        freq = pinmap.BACKLIGHT_PWM_FREQ
     if pin is not None:
         targets = (("custom", pin),)
     else:

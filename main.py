@@ -98,12 +98,3 @@ def run_all():
 time.sleep_ms(5000)
 print("Starting hardware self-test...")
 run_all()
-
-# print("Testing backlights manually...")
-# time.sleep_ms(2000)
-# Pin(pinmap.BACKLIGHT, Pin.OUT).value(1)
-# time.sleep_ms(2000)
-# Pin(pinmap.BACKUP_BACKLIGHT, Pin.OUT).value(0)
-# time.sleep_ms(2000)
-print("Hardware self-test again.")
-run_all()

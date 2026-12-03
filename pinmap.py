@@ -16,7 +16,7 @@ SDI12_TX = 44
 SDI12_RX = 43
 SDI12_DIR = 42        # direction/enable pin, None if not used
 SDI12_INVERTED = False  # True if hardware inverts the line
-NEN_12V = 42          # enable pin for 12V, None if not used
+NEN_12V = 39         # enable pin for 12V, None if not used
 
 # --- Sharp memory LCD (SPI) ---
 LCD_SPI_ID = 2
