@@ -180,14 +180,17 @@ def test(i2c=None, addr=None, confirm=False):
         w, h = d.width, d.height
         print("[PASS] initialised %dx%d" % (w, h))
 
-        from drivers import times_large, times_small
+        from drivers import times_large, times_small, special_characters, icons
         d.fill(0)
         d.rect(0, 0, w, h, 1)
-        d.text("Soil Board", 8, 5, 1, times_large)
-        d.hline(4, 27, w - 8, 1)
-        d.text("SSD1306 %dx%d" % (w, h), 8, 32, 1, times_small)
-        d.text("Built-in 8x8 font", 8, 47, 1)
-        d.fill_rect(w - 20, h - 12, 14, 8, 1)
+        d.text("Soil Board", 8, 4, 1, times_large)
+        d.hline(4, 26, w - 8, 1)
+        d.text("SSD1306 %dx%d" % (w, h), 8, 31, 1, times_small)
+        x = 8                       # all status icons
+        for c in (icons.BATTERY_FULL, icons.BATTERY_2, icons.BATTERY_1,
+                  icons.BOX_EMPTY, icons.BOX_CHECKED,
+                  icons.BLE_CONNECTED, icons.BLE_DISCONNECTED, icons.DEGREE):
+            x = d.text(c, x, 48, 1, special_characters) + 4
         d.show()
         print("Pattern shown")
         time.sleep(3)

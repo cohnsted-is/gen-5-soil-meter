@@ -29,6 +29,8 @@ freeze(".",
             "drivers/roboto_slab_small.py",
             "drivers/roboto_slab_large.py",
             "drivers/times_large.py",
-            "drivers/times_small.py"
+            "drivers/times_small.py",
+            "drivers/special_characters.py",
+            "drivers/icons.py"
         ), 
         opt=3)
