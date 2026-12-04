@@ -10,12 +10,19 @@ I2C_SCL = 6
 I2C_FREQ = 100_000
 SHT40_ADDR = 0x44
 
+# --- SSD1306 OLED (same I2C bus as the SHT40) ---
+OLED_ADDR = 0x3C
+OLED_WIDTH = 128
+OLED_HEIGHT = 64      # 64 or 32
+OLED_ROTATE = True    # True if the display is mounted upside down (rotate 180)
+
 # --- SDI-12 ---
 SDI12_UART_ID = 1
-SDI12_TX = 44
-SDI12_RX = 43
+SDI12_TX = 43
+SDI12_RX = 44
 SDI12_DIR = 42        # direction/enable pin, None if not used
-SDI12_INVERTED = False  # True if hardware inverts the line
+SDI12_INVERTED = True   # hardware inverts the line: pin sees normal UART levels (plain UART, no invert=; break = TX pin low)
+SDI12_DIR_TX_LEVEL = 0  # DIR pin level that enables transmit (0 = transmit, 1 = receive), from the previous board's code
 NEN_12V = 39         # enable pin for 12V, None if not used
 
 # --- Sharp memory LCD (SPI) ---

@@ -32,8 +32,10 @@ def setup_keypad():
 
 
 def setup_sdi12():
-    # TODO: return SDI12(...) from pinmap
-    pass
+    from drivers.sdi12 import SDI12
+    return SDI12(pinmap.SDI12_UART_ID, pinmap.SDI12_TX, pinmap.SDI12_RX,
+                 pinmap.SDI12_DIR, pinmap.SDI12_INVERTED, pinmap.NEN_12V,
+                 pinmap.SDI12_DIR_TX_LEVEL)
 
 
 # ---------- Individual tests ----------
@@ -54,13 +56,19 @@ def test_display():
     return sharp_lcd.test()
 
 
+def test_oled():
+    from drivers import ssd1306
+    return ssd1306.test(setup_i2c(), pinmap.OLED_ADDR)
+
+
 def test_keypad():
     from drivers import keypad
     return keypad.test()
 
 
 def test_sdi12():
-    pass
+    from drivers import sdi12
+    return sdi12.test()
 
 
 # ---------- Runner ----------
@@ -69,9 +77,9 @@ TESTS = [
     ("SHT40", test_sht40),
     ("Backlight", test_backlight),
     ("Keypad", test_keypad),
+    ("OLED", test_oled),
     ("Display", test_display),
-    # SDI-12 test to be added later:
-    # ("SDI-12", test_sdi12),
+    ("SDI-12", test_sdi12),
 ]
 
 

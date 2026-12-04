@@ -42,11 +42,11 @@ class SharpLCD:
         self._bpl = width // 8          # data bytes per line
         self._lw = self._bpl + 2        # address + data + trailer
 
-        # MONO_HLSB: bit 0 of each byte is the leftmost pixel, which is what
-        # an LSB-first SPI transmits first.
+        # MONO_HMSB: bit 0 of each byte is the leftmost pixel (framebuf's naming
+        # is confusing), which is what an LSB-first SPI transmits first.
         self._buf = bytearray(self._bpl * height)
         self._mvbuf = memoryview(self._buf)
-        self.fb = framebuf.FrameBuffer(self._buf, width, height, framebuf.MONO_HLSB)
+        self.fb = framebuf.FrameBuffer(self._buf, width, height, framebuf.MONO_HMSB)
 
         self._rev = None
         if not lsb_first:
@@ -194,8 +194,10 @@ class SharpLCD:
                 self._glyph = bytearray(n)
             self._glyph[:n] = glyph
             # font_to_py pads each row to a whole byte, so the stride must be too
-            # font_to_py: MSB is the leftmost pixel unless the font is reversed
-            gfmt = framebuf.MONO_HLSB if font.reverse() else framebuf.MONO_HMSB
+            # font_to_py: bit 7 is the leftmost pixel unless the font is reversed.
+            # framebuf's naming is confusing: MONO_HLSB reads bit 7 as leftmost,
+            # MONO_HMSB reads bit 0 as leftmost.
+            gfmt = framebuf.MONO_HMSB if font.reverse() else framebuf.MONO_HLSB
             g = framebuf.FrameBuffer(self._glyph, w, h, gfmt, (w + 7) & ~7)
             self.fb.blit(g, x, y, 0, pal)
             x += w

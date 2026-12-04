@@ -13,7 +13,7 @@
 ## Hardware details that affect code (FILL IN)
 - Pin assignments: see pinmap.py (single source of truth; never hardcode pins elsewhere)
 - I2C pull-ups on board: TODO
-- SDI-12 interface circuit (level shifter, direction pin, inversion): TODO
+- SDI-12 interface circuit: hardware inverts the line (plain UART, break = TX pin low); DIR pin low = transmit, high = receive; own TX is echoed on RX (driver strips it); TX = GPIO43, RX = GPIO44 (the S3's UART0 pins, confirmed on the board); NEN_12V (GPIO39) low = sensor supply on. Sensor: Acclima TR315H at address 0.
 - Backlight drive (direct GPIO / transistor, PWM capable): TODO
 - Keypad type (matrix / individual buttons), active level, pull-ups: TODO
 - Display VCOM: via EXTCOMIN pin or software toggle bit: TODO
@@ -22,10 +22,14 @@
 - SDI-12 spec v1.4, sensor manual, SHT40 datasheet, LS027B7DH01 datasheet (put PDFs in docs/)
 
 ## Workflow
-- Claude Code cannot access the board. Deploy and run with mpremote:
-  - `tools/deploy.sh` copies main.py, pinmap.py, drivers/ to the board
-  - `mpremote run main.py` runs without saving
-- User pastes serial output back for debugging.
+- The board is on COM5 (native USB) of the Windows dev PC, so Claude Code can deploy and run with mpremote
+  (use PowerShell; the Bash tool's PATH may lack Python). Thonny must be disconnected (it holds the port).
+  - `tools\deploy.ps1` copies main.py, pinmap.py, drivers/ to the board
+  - `tools\deploy.ps1 -Run main.py` deploys and runs without saving; `-Exec "<python>"` runs a snippet
+  - `tools\deploy.ps1 -NoDeploy -Run tools\lcd_debug.py` runs a local script as is
+  - A crash resets the board and drops the USB port; the last output printed shows where it died
+- Tests needing a person (keypad presses, seeing the backlight/display) cannot be judged by Claude; ask the user.
+- `tools/deploy.sh` is the bash equivalent.
 - One component at a time; commit to git after each test passes.
 
 ## Conventions

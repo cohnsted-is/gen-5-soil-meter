@@ -24,8 +24,11 @@ freeze(".",
             "drivers/keypad.py",
             "drivers/sht40.py",
             "drivers/sharp_lcd.py",
+            "drivers/ssd1306.py",
             "drivers/sdi12.py",
             "drivers/roboto_slab_small.py",
-            "drivers/roboto_slab_large.py"
+            "drivers/roboto_slab_large.py",
+            "drivers/times_large.py",
+            "drivers/times_small.py"
         ), 
         opt=3)
