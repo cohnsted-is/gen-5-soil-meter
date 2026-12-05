@@ -1,108 +1,411 @@
-"""Board hardware self-test.
+"""Earth Scout firmware.
 
-Runs each component test in isolation. One failure does not stop the others.
+Boot: keypad LED on at once, boot screen, then load.
+Ready: "Push to Measure". SELECT reads the SHT40 (air temp/humidity) and takes
+a TDR measurement, and shows the values; SELECT again measures again.
+
+Power: the sensor's 12 V supply is OFF except during a measurement, which is
+always: power on -> read ID (I!) -> start measurement (C!) -> read data (D0!)
+-> power off.
+
+Standby: after 3 minutes without a key press the display turns off and the
+keypad LED flashes; any key wakes the display (that press is not acted on).
+
+The hardware self-test lives in selftest.py.
 """
-import sys
 import time
-from machine import Pin, I2C, SPI, SoftI2C
+import machine
+from machine import Pin, I2C
 
 import pinmap
+import settings
+from version import FIRMWARE_VERSION
+
+_T0 = time.ticks_ms()
+Pin(pinmap.KEYPAD_LED, Pin.OUT, value=1)    # LED first, before anything slow
+
+import sys
+from drivers.ssd1306 import SSD1306
+from drivers import times_large, times_small, special_characters, icons
+
+# Result screens, switched with UP / DOWN. Each row:
+# (source, index, label, unit, decimals, draw degree sign before unit)
+# source "soil" = index into the TDR's five values (value 3, index 2, is not
+# shown), "air" = index into the SHT40 reading (0 = temp C, 1 = RH %).
+PAGES = (
+    (
+        ("soil", 0, "VWC", "%", 1, False),
+        ("soil", 3, "Bulk EC", "uS/cm", 0, False),
+        ("soil", 4, "Pore EC", "uS/cm", 0, False),
+    ),
+    (
+        ("air", 0, "Air Temp", "C", 1, True),
+        ("air", 1, "Humidity", "%", 1, False),
+        ("soil", 1, "Soil Temp", "C", 1, True),
+    ),
+)
+ROW_TOP = 11        # first row's top y, below the status icons
+ROW_PITCH = 17      # row spacing: 11 px digits + underline + gap
+
+# CPU clock after the boot screen is up (the board boots at 240 MHz). Keep it
+# at 80 MHz or more: at 80 MHz and above the peripheral clock stays 80 MHz, so
+# I2C and the 1200 baud SDI-12 UART are unaffected. 40 MHz worked in tests but
+# 20 MHz broke the USB serial link. 0 = leave at the boot frequency.
+CPU_FREQ_MHZ = 80
+
+SENSOR_ADDR = "0"
+SENSOR_STARTUP_MS = 300     # sensor answers ~270 ms after power-on; the
+                            # driver's command retries cover any slower start
+BOOT_MIN_MS = 1500          # keep the boot screen up at least this long (0 = off)
+
+# Standby: after this long without a key press the display turns off and the
+# keypad LED flashes (BLINK_ON_MS every BLINK_PERIOD_MS). Any key wakes it.
+DISPLAY_TIMEOUT_MS = 3 * 60 * 1000
+BLINK_PERIOD_MS = 2000
+BLINK_ON_MS = 60
+
+# Battery icon by voltage: first row whose threshold the voltage reaches.
+BATTERY_LEVELS = (
+    (4.2, icons.BATTERY_FULL),
+    (4.0, icons.BATTERY_2),
+    (0.0, icons.BATTERY_1),
+)
+
+# Status icons shown at the top.
+BATTERY_ICON = icons.BATTERY_FULL
+BLE_ICON = icons.BLE_DISCONNECTED       # BLE_CONNECTED while a phone is connected
+
+W = pinmap.OLED_WIDTH
+H = pinmap.OLED_HEIGHT
+_display = None
 
 
-# ---------- Setup helpers (one per component) ----------
-
-def setup_i2c():
-    return I2C(pinmap.I2C_ID, scl=Pin(pinmap.I2C_SCL),
-               sda=Pin(pinmap.I2C_SDA), freq=pinmap.I2C_FREQ)
+def log(msg):
+    print("[%5d ms] %s" % (time.ticks_diff(time.ticks_ms(), _T0), msg))
 
 
-def setup_lcd():
-    # TODO: create SPI (baudrate ~1-2 MHz, firstbit LSB if supported), return SharpLCD
-    pass
+# ---------- Screens ----------
+
+def center(d, s, y, font):
+    d.text(s, (W - d.text_width(s, font)) // 2, y, 1, font)
 
 
-def setup_backlight():
-    from drivers.backlight import Backlight
-    return Backlight(pinmap.BACKLIGHT, pinmap.BACKLIGHT_PWM_FREQ)
+def status_bar(d):
+    """Battery icon top right, BLE icon to its left."""
+    bw = d.text_width(BATTERY_ICON, special_characters)
+    ew = d.text_width(BLE_ICON, special_characters)
+    bx = W - bw - 2
+    d.text(BATTERY_ICON, bx, 1, 1, special_characters)
+    d.text(BLE_ICON, bx - ew - 4, 1, 1, special_characters)
 
 
-def setup_keypad():
-    from drivers.keypad import Keypad
-    return Keypad()
+def draw_boot(d):
+    d.fill(0)
+    center(d, "Earth Scout", 14, times_large)
+    center(d, "Loading...", 36, times_small)
+    center(d, "v" + FIRMWARE_VERSION, 51, times_small)
+    d.show()
 
 
-def setup_sdi12():
+def draw_ready(d):
+    d.fill(0)
+    status_bar(d)
+    center(d, "Push to Measure", (H - 18) // 2, times_large)
+    d.show()
+
+
+def draw_measuring(d):
+    d.fill(0)
+    status_bar(d)
+    center(d, "Measuring...", (H - 18) // 2, times_large)
+    d.show()
+
+
+def draw_message(d, line1, line2):
+    d.fill(0)
+    status_bar(d)
+    center(d, line1, 20, times_large)
+    center(d, line2, 42, times_small)
+    d.show()
+
+
+def draw_result(d, page, vals, air):
+    """One result page: per row a small label (with unit) at the left, the
+    value in the large font at the right, and a line under the pair.
+    vals = TDR values, air = (temp, rh) or None; a missing value shows "--"."""
+    d.fill(0)
+    status_bar(d)
+    d.text("%d/%d" % (page + 1, len(PAGES)), 4, 1, 1, times_small)
+    y = ROW_TOP
+    fahrenheit = settings.get("temp_units") == "F"
+    dsm = settings.get("ec_units") == "dS/m"
+    for source, idx, label, unit, decimals, degree in PAGES[page]:
+        src = vals if source == "soil" else air
+        # the table is in C and uS/cm; convert to the user's units
+        if unit == "C" and fahrenheit:
+            unit = "F"
+            conv = lambda v: v * 9 / 5 + 32
+        elif unit == "uS/cm" and dsm:
+            unit, decimals = "dS/m", 3
+            conv = lambda v: v / 1000
+        else:
+            conv = lambda v: v
+        if src and idx < len(src):
+            text = "%.*f" % (decimals, conv(src[idx]))
+        else:
+            text = "--"
+        # small text baselines match the digits (large digits sit at y+2..y+12)
+        d.text(label, 4, y + 4, 1, times_small)
+        # value, then degree sign (if any) and unit, right-aligned as a group
+        dw = d.text_width(icons.DEGREE, special_characters) + 1 if degree else 0
+        uw = d.text_width(unit, times_small)
+        x = W - 4 - uw - dw - 2 - d.text_width(text, times_large)
+        x = d.text(text, x, y, 1, times_large) + 2
+        if degree:
+            x = d.text(icons.DEGREE, x, y + 4, 1, special_characters) + 1
+        d.text(unit, x, y + 4, 1, times_small)
+        d.hline(2, y + 14, W - 4, 1)
+        y += ROW_PITCH
+    d.show()
+
+
+# ---------- Battery ----------
+
+def update_battery(bat):
+    """Read the battery and pick the icon for it."""
+    global BATTERY_ICON
+    v = bat.voltage()
+    for threshold, icon in BATTERY_LEVELS:
+        if v >= threshold:
+            BATTERY_ICON = icon
+            break
+    log("battery %.2f V" % v)
+    return v
+
+
+# ---------- BLE commands ----------
+
+def ble_name(ble):
+    """Advertised name: the user's name as given, or the default plus the
+    chip serial so several devices can be told apart."""
+    name = settings.get("ble_name")
+    if name == settings.DEFAULTS["ble_name"]:
+        return ble.with_serial(name)
+    return name
+
+
+def handle_command(cmd, bat, ble):
+    """Run one {NAME, arg, ...} command from the phone.
+
+    Returns (reply, changed): the text to send back and whether a setting
+    that affects the display changed.
+        {BAT}                  battery voltage         -> {OK, 3.500V}
+        {FWV}                  firmware version        -> {OK, 5.1.1}
+        {RST}                  settings to defaults    -> {OK}
+        {LNG, english}         language                -> {OK}
+        {UNT, F, dS/m}         temperature, EC units   -> {OK}
+        {BTN, SOILCB-000005}   BLE name                -> {OK}
+    Anything else gets {ERR, UNKNOWN} (or {ERR, ARGS} / {ERR, VALUE}).
+    """
+    parts = [p.strip() for p in cmd[1:-1].split(",")]
+    name, args = parts[0].upper(), parts[1:]
+    nargs = len(args)
+    ok = "{OK}"
+    if name == "BAT" and nargs == 0:
+        return "{OK, %.3fV}" % update_battery(bat), False
+    if name == "FWV" and nargs == 0:
+        return "{OK, %s}" % FIRMWARE_VERSION, False
+    if name == "RST" and nargs == 0:
+        settings.reset()
+        ble.set_name(ble_name(ble))
+        return ok, True
+    if name == "LNG" and nargs == 1:
+        lang = settings.match("language", args[0])
+        if lang and settings.set("language", lang):
+            return ok, True
+        return "{ERR, VALUE}", False
+    if name == "UNT" and nargs == 2:
+        temp = settings.match("temp_units", args[0])
+        ec = settings.match("ec_units", args[1])
+        if temp and ec and settings.set_many({"temp_units": temp, "ec_units": ec}):
+            return ok, True
+        return "{ERR, VALUE}", False
+    if name == "BTN" and nargs == 1:
+        if settings.set("ble_name", args[0]):
+            ble.set_name(ble_name(ble))
+            return ok, False
+        return "{ERR, VALUE}", False
+    if name in ("BAT", "FWV", "RST", "LNG", "UNT", "BTN"):
+        return "{ERR, ARGS}", False
+    return "{ERR, UNKNOWN}", False
+
+
+# ---------- Measurement ----------
+
+def read_air(sht):
+    """Air (temp C, RH %) from the SHT40, or None on an error."""
+    try:
+        t, rh = sht.read()
+        log("air %.1f C, %.0f %%" % (t, rh))
+        return t, rh
+    except Exception as e:
+        log("SHT40 error: %r" % e)
+        return None
+
+
+def take_measurement(sdi):
+    """power on -> read ID -> start measurement -> read data -> power off.
+
+    Returns the list of values, or None. The sensor is always powered off
+    again, even on an error. Blocks for the whole sequence (~2-3 s).
+    """
+    try:
+        info = None
+        for attempt in range(2):
+            sdi.power_on(SENSOR_STARTUP_MS)
+            info = sdi.identify(SENSOR_ADDR)
+            if info:
+                break
+            log("sensor ID: no answer (attempt %d)" % (attempt + 1))
+            sdi.power_off()
+            time.sleep_ms(300)
+        if not info:
+            return None
+        log("sensor %s %s v%s" % (info["vendor"], info["model"], info["version"]))
+        return sdi.read_measurement(SENSOR_ADDR)
+    finally:
+        sdi.power_off()
+
+
+# ---------- Application ----------
+
+def main():
+    global _display, BLE_ICON
+    i2c = I2C(pinmap.I2C_ID, scl=Pin(pinmap.I2C_SCL), sda=Pin(pinmap.I2C_SDA),
+              freq=pinmap.I2C_FREQ)
+    settings.load()             # user settings from settings.json (defaults if none)
+    d = _display = SSD1306(i2c, pinmap.OLED_ADDR, W, H, rotate=pinmap.OLED_ROTATE)
+    draw_boot(d)
+    log("boot screen up, firmware v%s" % FIRMWARE_VERSION)
+    if CPU_FREQ_MHZ:
+        machine.freq(CPU_FREQ_MHZ * 1_000_000)  # after the fast boot, save power
+        log("cpu %d MHz" % (machine.freq() // 1_000_000))
+
+    from drivers.keypad import Keypad, SELECT, UP, DOWN
     from drivers.sdi12 import SDI12
-    return SDI12(pinmap.SDI12_UART_ID, pinmap.SDI12_TX, pinmap.SDI12_RX,
-                 pinmap.SDI12_DIR, pinmap.SDI12_INVERTED, pinmap.NEN_12V,
-                 pinmap.SDI12_DIR_TX_LEVEL)
+    from drivers.battery import Battery
+    from drivers.sht40 import SHT40
+    from drivers.ble import BLEUart
+    sht = SHT40(i2c, pinmap.SHT40_ADDR)
+    kp = Keypad()
+    kp.led_on()                 # Keypad() resets the LED pin; turn it back on
+    bat = Battery(pinmap.BATTERY_ADC, pinmap.BATTERY_DIVIDER)
+    update_battery(bat)
+    sdi = SDI12(pinmap.SDI12_UART_ID, pinmap.SDI12_TX, pinmap.SDI12_RX,
+                pinmap.SDI12_DIR, pinmap.SDI12_INVERTED, pinmap.NEN_12V,
+                pinmap.SDI12_DIR_TX_LEVEL)      # sensor supply starts OFF
+
+    wait = BOOT_MIN_MS - time.ticks_diff(time.ticks_ms(), _T0)
+    if wait > 0:
+        time.sleep_ms(wait)
+    draw_ready(d)
+    log("ready")
+    name = settings.get("ble_name")
+    if name == settings.DEFAULTS["ble_name"]:
+        name = BLEUart.with_serial(name)
+    ble = BLEUart(name)         # advertises from now on, also in standby
+    log("BLE advertising as '%s'" % ble.name)
+    last_activity = time.ticks_ms()
+    standby = False
+    vals = air = None           # last measurement, shown on the result pages
+    page = 0
+    screen = "ready"            # what is on the display: ready / result / fail
+    phone = False
+
+    def redraw():
+        if screen == "result":
+            draw_result(d, page, vals, air)
+        elif screen == "fail":
+            draw_message(d, "No reading", "Push to retry")
+        else:
+            draw_ready(d)
+
+    while True:
+        now = time.ticks_ms()
+
+        # BLE: connection icon and commands from the phone
+        if ble.connected != phone:
+            phone = ble.connected
+            BLE_ICON = icons.BLE_CONNECTED if phone else icons.BLE_DISCONNECTED
+            log("phone %s" % ("connected" if phone else "disconnected"))
+            if not standby:
+                redraw()
+        cmd = ble.read_command()
+        if cmd:
+            log("BLE command %s" % cmd)
+            reply, changed = handle_command(cmd, bat, ble)
+            ble.send(reply)
+            log("BLE reply %s" % reply)
+            if changed and not standby:
+                redraw()                # new units show at once
+
+        key = kp.get_key()
+        if key:
+            last_activity = now
+            if standby:
+                # Any key wakes the display; the press itself is not acted on
+                standby = False
+                vals = None             # back to the ready screen
+                screen = "ready"
+                update_battery(bat)
+                draw_ready(d)           # fresh screen while the panel is still off
+                d.poweron()
+                kp.led_on()
+                log("woke on %s" % key)
+            elif key == SELECT:
+                update_battery(bat)     # at rest, before the sensor loads it
+                draw_measuring(d)
+                air = read_air(sht)     # before the sensor's 12 V converter warms things
+                vals = take_measurement(sdi)
+                log("measurement: %s" % (vals,))
+                page = 0
+                screen = "result" if vals else "fail"
+                redraw()
+                last_activity = time.ticks_ms()     # the measurement took a while
+            elif key in (UP, DOWN) and vals:
+                # switch result page (wraps around)
+                page = (page + (1 if key == DOWN else -1)) % len(PAGES)
+                draw_result(d, page, vals, air)
+                log("page %d" % (page + 1))
+        elif not standby and time.ticks_diff(now, last_activity) >= DISPLAY_TIMEOUT_MS:
+            standby = True
+            d.poweroff()
+            log("display off after %d s idle, standby" % (DISPLAY_TIMEOUT_MS // 1000))
+        if standby:
+            # short LED flash every BLINK_PERIOD_MS shows the device is alive
+            if time.ticks_diff(now, last_activity) % BLINK_PERIOD_MS < BLINK_ON_MS:
+                kp.led_on()
+            else:
+                kp.led_off()
+            time.sleep_ms(20)
+        else:
+            time.sleep_ms(10)
 
 
-# ---------- Individual tests ----------
-
-def test_sht40():
-    from drivers import sht40
-    return sht40.test(setup_i2c(), pinmap.SHT40_ADDR)
-
-
-def test_backlight():
-    # Tests both the main and backup backlights
-    from drivers import backlight
-    return backlight.test()
-
-
-def test_display():
-    from drivers import sharp_lcd
-    return sharp_lcd.test()
-
-
-def test_oled():
-    from drivers import ssd1306
-    return ssd1306.test(setup_i2c(), pinmap.OLED_ADDR)
-
-
-def test_keypad():
-    from drivers import keypad
-    return keypad.test()
-
-
-def test_sdi12():
-    from drivers import sdi12
-    return sdi12.test()
-
-
-# ---------- Runner ----------
-
-TESTS = [
-    ("SHT40", test_sht40),
-    ("Backlight", test_backlight),
-    ("Keypad", test_keypad),
-    ("OLED", test_oled),
-    ("Display", test_display),
-    ("SDI-12", test_sdi12),
-]
-
-
-def run_all():
-    results = []
-    for name, fn in TESTS:
-        print("\n=== {} ===".format(name))
+def show_error(e):
+    sys.print_exception(e)
+    if _display is not None:
         try:
-            ok = bool(fn())
-        except Exception as e:
-            print("Exception:")
-            sys.print_exception(e)
-            ok = False
-        print("[PASS]" if ok else "[FAIL]", name)
-        results.append((name, ok))
-
-    print("\n===== SUMMARY =====")
-    for name, ok in results:
-        print("{:<12} {}".format(name, "PASS" if ok else "FAIL"))
-    return all(ok for _, ok in results)
+            _display.fill(0)
+            center(_display, "Error", 14, times_large)
+            center(_display, str(e)[:20], 38, times_small)
+            _display.show()
+        except Exception:
+            pass
 
 
-# TODO: optional menu to run a single test by name from the REPL
-time.sleep_ms(5000)
-print("Starting hardware self-test...")
-run_all()
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        show_error(e)

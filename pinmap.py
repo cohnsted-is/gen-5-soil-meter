@@ -7,7 +7,7 @@ Fill in from the schematic. Use None for anything not yet decided.
 I2C_ID = 0
 I2C_SDA = 5
 I2C_SCL = 6
-I2C_FREQ = 100_000
+I2C_FREQ = 400_000    # faster OLED refresh; SHT40 and SSD1306 both support 400 kHz
 SHT40_ADDR = 0x44
 
 # --- SSD1306 OLED (same I2C bus as the SHT40) ---
@@ -47,3 +47,7 @@ KEYPAD_SELECT = 10
 KEYPAD_DOWN = 11
 KEYPAD_BACKLIGHT = 12
 KEYPAD_LED = 13
+
+# --- Battery (3 AA, ~3.8-4.5 V) ---
+BATTERY_ADC = 3       # ADC1_CH2, between two 470k resistors in series
+BATTERY_DIVIDER = 2.0 # true battery voltage = ADC pin voltage * this

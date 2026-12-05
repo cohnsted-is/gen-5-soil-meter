@@ -40,10 +40,13 @@ if (-not $NoDeploy) {
     mpremote connect $Port fs mkdir :drivers 2>$null | Out-Null
     $ErrorActionPreference = "Stop"
     Invoke-Mp fs cp pinmap.py :pinmap.py
+    Invoke-Mp fs cp settings.py :settings.py
+    Invoke-Mp fs cp version.py :version.py
     foreach ($f in Get-ChildItem drivers -Filter *.py) {
         Invoke-Mp fs cp $f.FullName ":drivers/$($f.Name)"
     }
     Invoke-Mp fs cp main.py :main.py
+    Invoke-Mp fs cp selftest.py :selftest.py
     Write-Host "Deployed."
 }
 
