@@ -52,6 +52,8 @@ class SSD1306(framebuf.FrameBuffer):
         self._mv = memoryview(self._buf)
         super().__init__(self._mv[1:], width, height, framebuf.MONO_VLSB)
         self._cmdbuf = bytearray(2)
+        self.present = True     # False once the display stopped answering (not
+                                # connected or unplugged); then all I2C output is skipped
         self._glyph = bytearray(64)     # grows if a font needs more
         self._pal = framebuf.FrameBuffer(bytearray(1), 2, 1, framebuf.MONO_HLSB)
         self._init_display()
@@ -59,14 +61,20 @@ class SSD1306(framebuf.FrameBuffer):
     # ---- low level ----
 
     def _cmd(self, cmd, arg=None):
-        """Send one command (and optional argument byte)."""
+        """Send one command (and optional argument byte). A display that does
+        not answer sets self.present = False and later calls do nothing."""
+        if not self.present:
+            return
         cb = self._cmdbuf
         cb[0] = _CTRL_CMD
         cb[1] = cmd
-        self.i2c.writeto(self.addr, cb)
-        if arg is not None:
-            cb[1] = arg
+        try:
             self.i2c.writeto(self.addr, cb)
+            if arg is not None:
+                cb[1] = arg
+                self.i2c.writeto(self.addr, cb)
+        except OSError:
+            self.present = False
 
     def _init_display(self):
         self._cmd(_DISPLAY_OFF)
@@ -91,13 +99,18 @@ class SSD1306(framebuf.FrameBuffer):
     # ---- public API ----
 
     def show(self):
-        """Send the framebuffer to the display."""
+        """Send the framebuffer to the display (skipped if it is not present)."""
+        if not self.present:
+            return
         # column range 0..width-1, page range 0..pages-1
-        self.i2c.writeto(self.addr, bytes((_CTRL_CMD, _SET_COL_ADDR, 0,
-                                           self.width - 1)))
-        self.i2c.writeto(self.addr, bytes((_CTRL_CMD, _SET_PAGE_ADDR, 0,
-                                           self._pages - 1)))
-        self.i2c.writeto(self.addr, self._buf)
+        try:
+            self.i2c.writeto(self.addr, bytes((_CTRL_CMD, _SET_COL_ADDR, 0,
+                                               self.width - 1)))
+            self.i2c.writeto(self.addr, bytes((_CTRL_CMD, _SET_PAGE_ADDR, 0,
+                                               self._pages - 1)))
+            self.i2c.writeto(self.addr, self._buf)
+        except OSError:
+            self.present = False
 
     def text(self, s, x, y, color=1, font=None):
         """Draw s with top-left at (x, y). font is a font_to_py module

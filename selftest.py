@@ -2,7 +2,7 @@
 
 Runs each component test in isolation. One failure does not stop the others.
 
-Run:  tools\deploy.ps1 -Run selftest.py
+Run:  tools/deploy.sh --run selftest.py   (Windows: tools\deploy.ps1 -Run selftest.py)
 or from the REPL:  import selftest; selftest.run_all()
 """
 import sys

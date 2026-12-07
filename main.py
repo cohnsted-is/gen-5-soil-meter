@@ -292,7 +292,8 @@ def main():
     settings.load()             # user settings from settings.json (defaults if none)
     d = _display = SSD1306(i2c, pinmap.OLED_ADDR, W, H, rotate=pinmap.OLED_ROTATE)
     draw_boot(d)
-    log("boot screen up, firmware v%s" % FIRMWARE_VERSION)
+    log("boot screen up, firmware v%s" % FIRMWARE_VERSION if d.present
+        else "no display found, running without it (firmware v%s)" % FIRMWARE_VERSION)
     if CPU_FREQ_MHZ:
         machine.freq(CPU_FREQ_MHZ * 1_000_000)  # after the fast boot, save power
         log("cpu %d MHz" % (machine.freq() // 1_000_000))
