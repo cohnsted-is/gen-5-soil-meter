@@ -22,6 +22,8 @@ import settings
 from version import FIRMWARE_VERSION
 
 _T0 = time.ticks_ms()
+import power
+power.release_holds()       # pins held through deep sleep (no-op after a normal reset)
 Pin(pinmap.KEYPAD_LED, Pin.OUT, value=1)    # LED first, before anything slow
 
 import sys
@@ -63,6 +65,10 @@ BOOT_MIN_MS = 1500          # keep the boot screen up at least this long (0 = of
 DISPLAY_TIMEOUT_MS = 3 * 60 * 1000
 BLINK_PERIOD_MS = 2000
 BLINK_ON_MS = 60
+# Deep sleep: this long after the display went off (and no phone connected or
+# talking) the board goes into deep sleep. Any key wakes it with a full restart;
+# BLE and USB are off while it sleeps.
+DEEP_SLEEP_TIMEOUT_MS = 3 * 60 * 1000
 
 # Battery icon by voltage: first row whose threshold the voltage reaches.
 BATTERY_LEVELS = (
@@ -299,6 +305,9 @@ def main():
     sht = SHT40(i2c, pinmap.SHT40_ADDR)
     kp = Keypad()
     kp.led_on()                 # Keypad() resets the LED pin; turn it back on
+    if power.woke_from_deep_sleep():
+        log("woke from deep sleep")
+        kp.wait_release(2000)   # the wake-up key press must not act as a command
     bat = Battery(pinmap.BATTERY_ADC, pinmap.BATTERY_DIVIDER)
     update_battery(bat)
     sdi = SDI12(pinmap.SDI12_UART_ID, pinmap.SDI12_TX, pinmap.SDI12_RX,
@@ -321,6 +330,7 @@ def main():
     page = 0
     screen = "ready"            # what is on the display: ready / result / fail
     phone = False
+    sleep_since = last_activity     # start of the standby period (deep sleep timer)
 
     def redraw():
         if screen == "result":
@@ -341,6 +351,8 @@ def main():
             if not standby:
                 redraw()
         cmd = ble.read_command()
+        if phone or cmd:
+            sleep_since = now           # a connected phone keeps the board awake
         if cmd:
             log("BLE command %s" % cmd)
             reply, changed = handle_command(cmd, bat, ble)
@@ -379,8 +391,15 @@ def main():
                 log("page %d" % (page + 1))
         elif not standby and time.ticks_diff(now, last_activity) >= DISPLAY_TIMEOUT_MS:
             standby = True
+            sleep_since = now
             d.poweroff()
             log("display off after %d s idle, standby" % (DISPLAY_TIMEOUT_MS // 1000))
+        if standby and time.ticks_diff(now, sleep_since) >= DEEP_SLEEP_TIMEOUT_MS:
+            log("deep sleep after %d s in standby" % (DEEP_SLEEP_TIMEOUT_MS // 1000))
+            kp.led_off()
+            sdi.power_off()
+            ble.deinit()
+            power.deep_sleep()          # does not return; a key restarts the firmware
         if standby:
             # short LED flash every BLINK_PERIOD_MS shows the device is alive
             if time.ticks_diff(now, last_activity) % BLINK_PERIOD_MS < BLINK_ON_MS:

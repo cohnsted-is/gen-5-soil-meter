@@ -60,6 +60,16 @@ class Keypad:
         pressed = self.update()
         return pressed[0] if pressed else None
 
+    def wait_release(self, timeout_ms=2000):
+        """Block until no key is pressed (or the timeout), ignoring the presses.
+        For a key still held down when the firmware starts, e.g. the wake-up key."""
+        start = time.ticks_ms()
+        while time.ticks_diff(time.ticks_ms(), start) < timeout_ms:
+            self.update()
+            if not any(self._state) and not any(self._raw):
+                return
+            time.sleep_ms(10)
+
     def led_on(self):
         self._led.value(1)
 

@@ -42,6 +42,7 @@ if (-not $NoDeploy) {
     Invoke-Mp fs cp pinmap.py :pinmap.py
     Invoke-Mp fs cp settings.py :settings.py
     Invoke-Mp fs cp version.py :version.py
+    Invoke-Mp fs cp power.py :power.py
     foreach ($f in Get-ChildItem drivers -Filter *.py) {
         Invoke-Mp fs cp $f.FullName ":drivers/$($f.Name)"
     }

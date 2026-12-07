@@ -31,6 +31,7 @@
   - `tools\deploy.ps1 -Run selftest.py` runs the hardware self-test; `-Exec "<python>"` runs a snippet
   - `tools\deploy.ps1 -NoDeploy -Run tools\lcd_debug.py` runs a local script as is
   - A crash resets the board and drops the USB port; the last output printed shows where it died
+  - Deep sleep (6 min idle) also drops the USB port; press any key to wake the board before deploying
 - Tests needing a person (keypad presses, seeing the backlight/display) cannot be judged by Claude; ask the user.
 - `tools/deploy.sh` is the bash equivalent.
 - One component at a time; commit to git after each test passes.
