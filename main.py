@@ -81,6 +81,18 @@ BATTERY_LEVELS = (
 BATTERY_ICON = icons.BATTERY_FULL
 BLE_ICON = icons.BLE_DISCONNECTED       # BLE_CONNECTED while a phone is connected
 
+# Operating mode, not saved: the unit always boots in On-Demand mode.
+#   "O" On-Demand: keypad works, SELECT measures.
+#   "M" Meter+: keypad disabled, the phone starts measurements with {MES}.
+MODE = "O"
+LAST_DATA = None        # last {MES} data reply, resent by {RES} (none since power-on)
+
+# {RTC, unix_time}: accepted range (2020..2100). MicroPython on the ESP32 counts
+# seconds from 2000-01-01, so unix time is shifted by EPOCH_OFFSET (0 if a port uses 1970).
+RTC_MIN = 1577836800
+RTC_MAX = 4102444800
+EPOCH_OFFSET = 946684800 if time.gmtime(0)[0] == 2000 else 0
+
 W = pinmap.OLED_WIDTH
 H = pinmap.OLED_HEIGHT
 _display = None
@@ -117,6 +129,15 @@ def draw_ready(d):
     d.fill(0)
     status_bar(d)
     center(d, "Push to Measure", (H - 18) // 2, times_large)
+    d.show()
+
+
+def draw_meter_plus(d):
+    """Meter+ mode: the phone drives the device, the keypad does nothing."""
+    d.fill(0)
+    status_bar(d)
+    center(d, "Meter+ Mode", 16, times_large)
+    center(d, "keypad disabled", 40, times_small)
     d.show()
 
 
@@ -204,7 +225,13 @@ def handle_command(cmd, bat, ble):
     """Run one {NAME, arg, ...} command from the phone.
 
     Returns (reply, changed): the text to send back and whether a setting
-    that affects the display changed.
+    or the mode changed (the display needs a redraw). reply None means
+    "take a measurement now" ({MES}); the caller sends the data.
+        {MOD}                  current mode            -> {OK, O} or {OK, M}
+        {MOD, M} / {MOD, O}    Meter+ / On-Demand mode -> {OK}
+        {MES}                  measure (switches to Meter+ mode first)
+        {RTC, 1796687051}      set the clock (unix time, UTC) -> {OK}
+        {RES}                  resend the last {MES} data -> {OK, ...} or {ERR, NODATA}
         {BAT}                  battery voltage         -> {OK, 3.500V}
         {FWV}                  firmware version        -> {OK, 5.1.1}
         {RST}                  settings to defaults    -> {OK}
@@ -217,6 +244,33 @@ def handle_command(cmd, bat, ble):
     name, args = parts[0].upper(), parts[1:]
     nargs = len(args)
     ok = "{OK}"
+    global MODE
+    if name == "MOD" and nargs == 0:
+        return "{OK, %s}" % MODE, False
+    if name == "MOD" and nargs == 1:
+        m = args[0].upper()
+        if m not in ("M", "O"):
+            return "{ERR, VALUE}", False
+        changed = m != MODE
+        MODE = m
+        return ok, changed
+    if name == "MES" and nargs == 0:
+        changed = MODE != "M"
+        MODE = "M"
+        return None, changed
+    if name == "RES" and nargs == 0:
+        return (LAST_DATA or "{ERR, NODATA}"), False
+    if name == "RTC" and nargs == 1:
+        try:
+            t = int(args[0])
+        except ValueError:
+            return "{ERR, VALUE}", False
+        if not RTC_MIN <= t < RTC_MAX:
+            return "{ERR, VALUE}", False
+        y, mo, day, h, mi, s, wd, _ = time.gmtime(t - EPOCH_OFFSET)
+        machine.RTC().datetime((y, mo, day, wd, h, mi, s, 0))
+        log("RTC set to %04d-%02d-%02d %02d:%02d:%02d UTC" % (y, mo, day, h, mi, s))
+        return ok, False
     if name == "BAT" and nargs == 0:
         return "{OK, %.3fV}" % update_battery(bat), False
     if name == "FWV" and nargs == 0:
@@ -241,7 +295,7 @@ def handle_command(cmd, bat, ble):
             ble.set_name(ble_name(ble))
             return ok, False
         return "{ERR, VALUE}", False
-    if name in ("BAT", "FWV", "RST", "LNG", "UNT", "BTN"):
+    if name in ("MOD", "MES", "RES", "RTC", "BAT", "FWV", "RST", "LNG", "UNT", "BTN"):
         return "{ERR, ARGS}", False
     return "{ERR, UNKNOWN}", False
 
@@ -283,10 +337,19 @@ def take_measurement(sdi):
         sdi.power_off()
 
 
+def data_reply(vals, air):
+    """{MES} answer, always in C and uS/cm (the app converts):
+    {OK, VWC, BulkEC, PoreEC, SoilTemp, AirTemp, RH}; "--" for a missing air reading."""
+    a = "%.1f" if air else "%s"
+    t, rh = air if air else ("--", "--")
+    return ("{OK, %.1f, %.0f, %.0f, %.1f, " + a + ", " + a + "}") % (
+        vals[0], vals[3], vals[4], vals[1], t, rh)
+
+
 # ---------- Application ----------
 
 def main():
-    global _display, BLE_ICON
+    global _display, BLE_ICON, LAST_DATA
     i2c = I2C(pinmap.I2C_ID, scl=Pin(pinmap.I2C_SCL), sda=Pin(pinmap.I2C_SDA),
               freq=pinmap.I2C_FREQ)
     settings.load()             # user settings from settings.json (defaults if none)
@@ -338,8 +401,34 @@ def main():
             draw_result(d, page, vals, air)
         elif screen == "fail":
             draw_message(d, "No reading", "Push to retry")
+        elif MODE == "M":
+            draw_meter_plus(d)
         else:
             draw_ready(d)
+
+    def wake():
+        """Leave standby: fresh ready (or Meter+) screen, display and LED on."""
+        nonlocal standby, vals, screen
+        standby = False
+        vals = None
+        screen = "ready"
+        update_battery(bat)
+        if not d.reconnect():           # re-initialise; retry a missing display
+            log("no display on wake")
+        redraw()                        # fresh screen while the panel is still off
+        d.poweron()
+        kp.led_on()
+
+    def measure():
+        """SHT40 + TDR measurement with the Measuring... screen; the result is
+        left in vals / air. Blocks ~2-3 s."""
+        nonlocal vals, air, last_activity
+        update_battery(bat)             # at rest, before the sensor loads it
+        draw_measuring(d)
+        air = read_air(sht)             # before the sensor's 12 V converter warms things
+        vals = take_measurement(sdi)
+        log("measurement: %s" % (vals,))
+        last_activity = time.ticks_ms()     # the measurement took a while
 
     while True:
         now = time.ticks_ms()
@@ -356,35 +445,44 @@ def main():
             sleep_since = now           # a connected phone keeps the board awake
         if cmd:
             log("BLE command %s" % cmd)
+            old_mode = MODE
             reply, changed = handle_command(cmd, bat, ble)
+            if MODE != old_mode:
+                vals = None             # a mode change returns to the ready screen
+                screen = "ready"
+            if reply is None:
+                # {MES}: measure (the mode is already Meter+), then send the data
+                if standby:
+                    wake()
+                    last_activity = now
+                measure()
+                screen = "ready"
+                redraw()                # back to the Meter+ Mode screen
+                reply = data_reply(vals, air) if vals else "{ERR, MEAS}"
+                if vals:
+                    LAST_DATA = reply
+            elif changed and not standby:
+                redraw()                # new units / mode show at once
             ble.send(reply)
             log("BLE reply %s" % reply)
-            if changed and not standby:
-                redraw()                # new units show at once
 
         key = kp.get_key()
         if key:
             last_activity = now
+            if not standby and not d.present and d.reconnect():
+                log("display is back")  # it was missing; the key below still acts
+                redraw()
             if standby:
                 # Any key wakes the display; the press itself is not acted on
-                standby = False
-                vals = None             # back to the ready screen
-                screen = "ready"
-                update_battery(bat)
-                draw_ready(d)           # fresh screen while the panel is still off
-                d.poweron()
-                kp.led_on()
+                wake()
                 log("woke on %s" % key)
+            elif MODE == "M":
+                pass                    # Meter+ mode: keypad disabled
             elif key == SELECT:
-                update_battery(bat)     # at rest, before the sensor loads it
-                draw_measuring(d)
-                air = read_air(sht)     # before the sensor's 12 V converter warms things
-                vals = take_measurement(sdi)
-                log("measurement: %s" % (vals,))
+                measure()
                 page = 0
                 screen = "result" if vals else "fail"
                 redraw()
-                last_activity = time.ticks_ms()     # the measurement took a while
             elif key in (UP, DOWN) and vals:
                 # switch result page (wraps around)
                 page = (page + (1 if key == DOWN else -1)) % len(PAGES)

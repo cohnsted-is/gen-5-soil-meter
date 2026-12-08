@@ -98,6 +98,14 @@ class SSD1306(framebuf.FrameBuffer):
 
     # ---- public API ----
 
+    def reconnect(self):
+        """Try to bring the display back after it stopped answering, or
+        re-initialise it (e.g. after it lost power). Returns self.present.
+        Leaves a blank, switched-on screen; redraw and show() afterwards."""
+        self.present = True
+        self._init_display()        # sets present = False again if it is silent
+        return self.present
+
     def show(self):
         """Send the framebuffer to the display (skipped if it is not present)."""
         if not self.present:
