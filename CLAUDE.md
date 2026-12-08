@@ -42,9 +42,23 @@ the SHT40 (air temp/RH), shows the values on the OLED, and answers text commands
   Commands are `{NAME, arg, ...}`, replies `{OK, ...}` or `{ERR, UNKNOWN|ARGS|VALUE}`:
   `{BAT}` battery volts, `{FWV}` firmware version, `{RST}` reset settings, `{LNG, english}`,
   `{UNT, F, dS/m}` temp and EC units, `{BTN, name}` BLE name. Handler: `handle_command()` in main.py.
-  No command triggers a measurement yet.
-- `power.py` – deep sleep. Output pins are held through sleep (sensor supply off, SDI-12 in receive, LED off);
-  any key wakes it via ext1 and restarts the firmware (`release_holds()` runs first at boot).
+  More commands: `{MOD}` / `{MOD, M|O}` mode (M = Meter+: keypad disabled, screen "Meter+ Mode"; O = On-Demand, the
+  default at every boot, not saved), `{MES}` measure and reply `{OK, VWC, BulkEC, PoreEC, SoilTemp, AirTemp, RH}`
+  (always C and uS/cm; switches to Meter+; `{ERR, MEAS}` on failure), `{RES}` resend the last `{MES}` data
+  (`{ERR, NODATA}` before the first), `{RTC, unix}` set the clock (UTC), `{MOD, L, count, duration}` start logging.
+- `datalog.py` – logging mode. `{MOD,L,10,3600}`: reading 1 now, last at `duration` s, evenly spaced; between readings
+  the board deep-sleeps (timer + keys). Each timer wake-up (no display/BLE) measures, appends a line to `log.csv`
+  (n, time = unix seconds from the RTC, vwc, bulk_ec, pore_ec, soil_temp, air_temp, rh; `--` if failed) and sleeps again; due times use the
+  RTC clock so they do not drift. `logstate.json` exists only during a session; finding it after a non-timer,
+  non-key boot = "Logging Interrupted" (log.csv kept, next session overwrites it). A key during a session shows
+  "Logging, N out of M" (N = readings left) for 5 s. After the last reading: "Logging Complete" 10 s, then sleep;
+  the next key/power-on shows it 5 s once more (`logdone` marker). Do not connect mpremote during a session: it
+  interrupts a wake-up. Not downloadable over BLE yet.
+- `power.py` – deep sleep (keys, plus an optional timer for logging).
+  Output pins are held through sleep; any key wakes it via ext1 and restarts the firmware (`release_holds()` runs first).
+- `ota.py` – OTA firmware update into the idle app slot (`{OTA, BEGIN|DATA|END|ABORT, ...}`), see `docs/ota.md`.
+  Needs a two-slot partition table (`build/`, `tools/build_firmware.sh`; custom MicroPython build, flashed once
+  over USB). Prepared offline, host-tested (`python tools/test_ota_host.py`), NOT yet run on the board.
 - `drivers/` – `sdi12`, `sht40`, `battery`, `keypad`, `ssd1306`, `ble`, plus the planned `sharp_lcd`/`backlight`;
   `icons.py` names the glyphs of the `special_characters` icon font; `times_*`/`roboto_slab_*` are fonts.
 - `version.py` – `FIRMWARE_VERSION` (reported by `{FWV}` and shown on the boot screen; bump on releases).
@@ -69,7 +83,7 @@ Thonny (or any serial monitor) must be disconnected: it holds the port.
 
 - **Linux**: one-time `tools/setup.sh` (project-local `.venv` with mpremote; needs `python3-venv` and
   membership of the `dialout` group). Then:
-  - `tools/deploy.sh` copies main.py, selftest.py, pinmap.py, settings.py, version.py, power.py, drivers/
+  - `tools/deploy.sh` copies main.py, selftest.py, pinmap.py, settings.py, version.py, power.py, datalog.py, ota.py, drivers/
   - `tools/deploy.sh --run selftest.py` deploys then runs the hardware self-test
   - `tools/deploy.sh --exec "<python>"` runs a snippet; `--no-deploy --run tools/sdi12_debug.py` runs a local script as is
   - `--port /dev/ttyACM0` overrides auto-detect

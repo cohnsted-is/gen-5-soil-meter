@@ -33,7 +33,7 @@ mp() { "$MPREMOTE" connect "$PORT" "$@"; }
 
 if [ "$DEPLOY" = 1 ]; then
     mp fs mkdir :drivers 2>/dev/null || true    # fails if it exists; fine
-    for f in pinmap.py settings.py version.py power.py main.py selftest.py; do
+    for f in pinmap.py settings.py version.py power.py datalog.py ota.py main.py selftest.py; do
         mp fs cp "$f" ":$f"
     done
     for f in drivers/*.py; do mp fs cp "$f" ":$f"; done

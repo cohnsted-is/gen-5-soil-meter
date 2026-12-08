@@ -28,7 +28,7 @@ _NUS_RX = (bluetooth.UUID("6E400002-B5A3-F393-E0A9-E50E24DCCA9E"),
 _NUS_SERVICE = (_NUS_UUID, (_NUS_TX, _NUS_RX))
 
 _ADV_INTERVAL_US = 250_000      # slower advertising = less radio power
-_RX_MAX = 128                   # bytes kept while waiting for a full command
+_RX_MAX = 1024                  # bytes kept while waiting for a full command (OTA data chunks)
 _DEFAULT_MTU = 23               # notification payload = MTU - 3
 
 

@@ -18,13 +18,17 @@ import machine
 from machine import Pin, I2C
 
 import pinmap
+import binascii
+import datalog
+import ota
 import settings
 from version import FIRMWARE_VERSION
 
 _T0 = time.ticks_ms()
 import power
 power.release_holds()       # pins held through deep sleep (no-op after a normal reset)
-Pin(pinmap.KEYPAD_LED, Pin.OUT, value=1)    # LED first, before anything slow
+if not power.woke_from_timer():          # logging wake-ups stay dark
+    Pin(pinmap.KEYPAD_LED, Pin.OUT, value=1)    # LED first, before anything slow
 
 import sys
 from drivers.ssd1306 import SSD1306
@@ -59,6 +63,14 @@ SENSOR_ADDR = "0"
 SENSOR_STARTUP_MS = 300     # sensor answers ~270 ms after power-on; the
                             # driver's command retries cover any slower start
 BOOT_MIN_MS = 1500          # keep the boot screen up at least this long (0 = off)
+NOTICE_MS = 2500            # same for the logging notices shown instead of it
+LOG_STARTED = ("Logging Started", "")
+LOG_DONE = ("Logging", "Complete")              # (large line, small line)
+LOG_INTERRUPTED = ("Logging", "Interrupted")
+LOG_STARTED_MS = 10000      # "Logging Started" stays up this long, then display off + sleep
+LOG_DONE_MS = 10000         # "Logging Complete" after the last reading, then display off + sleep
+LOG_DONE_AGAIN_MS = 5000    # same notice on a later key press / power-on
+LOG_PROGRESS_MS = 5000      # "Logging  n out of m" after a key press during a session
 
 # Standby: after this long without a key press the display turns off and the
 # keypad LED flashes (BLINK_ON_MS every BLINK_PERIOD_MS). Any key wakes it.
@@ -86,6 +98,10 @@ BLE_ICON = icons.BLE_DISCONNECTED       # BLE_CONNECTED while a phone is connect
 #   "M" Meter+: keypad disabled, the phone starts measurements with {MES}.
 MODE = "O"
 LAST_DATA = None        # last {MES} data reply, resent by {RES} (none since power-on)
+LOG_REQUEST = None      # (count, duration) from {MOD,L,count,duration}, started by the main loop
+OTA_REBOOT = False      # set when an update is armed: the main loop resets after the reply
+OTA_MIN_BATTERY_V = 3.8 # refuse to start an update below this (3 AA: ~3.8-4.5 V); tune on the bench
+_updater = ota.Updater()
 
 # {RTC, unix_time}: accepted range (2020..2100). MicroPython on the ESP32 counts
 # seconds from 2000-01-01, so unix time is shifted by EPOCH_OFFSET (0 if a port uses 1970).
@@ -229,6 +245,9 @@ def handle_command(cmd, bat, ble):
     "take a measurement now" ({MES}); the caller sends the data.
         {MOD}                  current mode            -> {OK, O} or {OK, M}
         {MOD, M} / {MOD, O}    Meter+ / On-Demand mode -> {OK}
+        {MOD, L, 10, 3600}     logging: 10 readings over 3600 s -> {OK}, then logs and sleeps
+        {OTA, BEGIN, size, sha256} / {OTA, DATA, offset, base64} / {OTA, END} / {OTA, ABORT}
+                               firmware update, see ota.py and docs/ota.md
         {MES}                  measure (switches to Meter+ mode first)
         {RTC, 1796687051}      set the clock (unix time, UTC) -> {OK}
         {RES}                  resend the last {MES} data -> {OK, ...} or {ERR, NODATA}
@@ -244,7 +263,7 @@ def handle_command(cmd, bat, ble):
     name, args = parts[0].upper(), parts[1:]
     nargs = len(args)
     ok = "{OK}"
-    global MODE
+    global MODE, LOG_REQUEST
     if name == "MOD" and nargs == 0:
         return "{OK, %s}" % MODE, False
     if name == "MOD" and nargs == 1:
@@ -254,6 +273,17 @@ def handle_command(cmd, bat, ble):
         changed = m != MODE
         MODE = m
         return ok, changed
+    if name == "MOD" and nargs == 3 and args[0].upper() == "L":
+        try:
+            count, duration = int(args[1]), int(args[2])
+        except ValueError:
+            return "{ERR, VALUE}", False
+        if not datalog.valid(count, duration):
+            return "{ERR, VALUE}", False
+        LOG_REQUEST = (count, duration)
+        return ok, False
+    if name == "MOD" and nargs == 3:
+        return "{ERR, VALUE}", False
     if name == "MES" and nargs == 0:
         changed = MODE != "M"
         MODE = "M"
@@ -295,7 +325,9 @@ def handle_command(cmd, bat, ble):
             ble.set_name(ble_name(ble))
             return ok, False
         return "{ERR, VALUE}", False
-    if name in ("MOD", "MES", "RES", "RTC", "BAT", "FWV", "RST", "LNG", "UNT", "BTN"):
+    if name == "OTA" and nargs >= 1:
+        return ota_command(args, bat), False
+    if name in ("MOD", "MES", "RES", "RTC", "OTA", "BAT", "FWV", "RST", "LNG", "UNT", "BTN"):
         return "{ERR, ARGS}", False
     return "{ERR, UNKNOWN}", False
 
@@ -337,6 +369,60 @@ def take_measurement(sdi):
         sdi.power_off()
 
 
+def ota_command(args, bat):
+    """{OTA, BEGIN, size, sha256}, {OTA, DATA, offset, base64}, {OTA, END}, {OTA, ABORT}.
+    One request at a time: the phone waits for each reply before the next chunk."""
+    global OTA_REBOOT
+    sub, n = args[0].upper(), len(args)
+    try:
+        if sub == "BEGIN" and n == 3:
+            if datalog.load():
+                return "{ERR, BUSY}"            # a logging session is running
+            if bat.voltage() < OTA_MIN_BATTERY_V:
+                return "{ERR, BATT}"
+            _updater.begin(int(args[1]), args[2])
+            log("OTA begin: %d bytes" % _updater.size)
+            return "{OK}"
+        if sub == "DATA" and n == 3:
+            _updater.write(int(args[1]), binascii.a2b_base64(args[2]))
+            return "{OK, %d}" % _updater.written    # bytes stored so far, to resync
+        if sub == "END" and n == 1:
+            _updater.end()
+            OTA_REBOOT = True                   # the main loop resets after the reply
+            log("OTA image verified, restarting into it")
+            return "{OK}"
+        if sub == "ABORT" and n == 1:
+            _updater.abort()
+            return "{OK}"
+    except ota.OTAError as e:
+        return "{ERR, %s}" % e
+    except (ValueError, OSError):
+        return "{ERR, VALUE}"
+    return "{ERR, ARGS}"
+
+
+def log_reading(state, sht, sdi):
+    """One logging mode reading: SHT40 + TDR, appended to the log file.
+    Returns True while more readings are due."""
+    stamp = datalog.begin_reading(state)    # waits for the due time
+    air = read_air(sht)
+    vals = take_measurement(sdi)
+    more = datalog.record(state, stamp, vals, air)
+    log("logged reading %d/%d: %s" % (state["done"], state["count"], vals))
+    return more
+
+
+def show_and_sleep(i2c, notice, ms, timer_ms=None):
+    """Show a two-line notice for ms, switch the display off and deep sleep
+    (keys wake it; timer_ms also wakes it, for the next logging reading)."""
+    d = SSD1306(i2c, pinmap.OLED_ADDR, W, H, rotate=pinmap.OLED_ROTATE)
+    draw_message(d, *notice)
+    time.sleep_ms(ms)
+    d.poweroff()
+    power.wait_keys_released()      # a held key would wake the board again at once
+    power.deep_sleep(timer_ms)
+
+
 def data_reply(vals, air):
     """{MES} answer, always in C and uS/cm (the app converts):
     {OK, VWC, BulkEC, PoreEC, SoilTemp, AirTemp, RH}; "--" for a missing air reading."""
@@ -349,12 +435,49 @@ def data_reply(vals, air):
 # ---------- Application ----------
 
 def main():
-    global _display, BLE_ICON, LAST_DATA
+    global _display, BLE_ICON, LAST_DATA, LOG_REQUEST
     i2c = I2C(pinmap.I2C_ID, scl=Pin(pinmap.I2C_SCL), sda=Pin(pinmap.I2C_SDA),
               freq=pinmap.I2C_FREQ)
     settings.load()             # user settings from settings.json (defaults if none)
+    from drivers.sdi12 import SDI12
+    from drivers.sht40 import SHT40
+    sht = SHT40(i2c, pinmap.SHT40_ADDR)
+    sdi = SDI12(pinmap.SDI12_UART_ID, pinmap.SDI12_TX, pinmap.SDI12_RX,
+                pinmap.SDI12_DIR, pinmap.SDI12_INVERTED, pinmap.NEN_12V,
+                pinmap.SDI12_DIR_TX_LEVEL)      # sensor supply starts OFF
+
+    # Logging mode: a session left its state file behind
+    notice = None
+    notice_ms = NOTICE_MS
+    state = datalog.load()
+    if state:
+        if CPU_FREQ_MHZ:
+            machine.freq(CPU_FREQ_MHZ * 1_000_000)
+        if power.woke_from_timer():
+            # scheduled reading: no display, no BLE; measure, log, sleep again
+            if log_reading(state, sht, sdi):
+                power.deep_sleep(timer_ms=datalog.next_delay_ms(state))
+            datalog.clear()             # that was the last reading
+            datalog.mark_done()         # a later key press / power-on shows it again
+            show_and_sleep(i2c, LOG_DONE, LOG_DONE_MS)      # then keys only
+        elif power.woke_from_key():
+            # a key during a session: progress for a moment, then back to sleep
+            left = state["count"] - state["done"]
+            log("key during logging, %d of %d readings left" % (left, state["count"]))
+            show_and_sleep(i2c, ("Logging", "%d out of %d" % (left, state["count"])),
+                           LOG_PROGRESS_MS, datalog.next_delay_ms(state))
+        else:
+            datalog.clear()             # power cycled or reset during a session
+            notice = LOG_INTERRUPTED
+    elif datalog.take_done():
+        notice = LOG_DONE               # finished earlier; shown again once
+        notice_ms = LOG_DONE_AGAIN_MS
+
     d = _display = SSD1306(i2c, pinmap.OLED_ADDR, W, H, rotate=pinmap.OLED_ROTATE)
-    draw_boot(d)
+    if notice:
+        draw_message(d, *notice)
+    else:
+        draw_boot(d)
     log("boot screen up, firmware v%s" % FIRMWARE_VERSION if d.present
         else "no display found, running without it (firmware v%s)" % FIRMWARE_VERSION)
     if CPU_FREQ_MHZ:
@@ -362,11 +485,8 @@ def main():
         log("cpu %d MHz" % (machine.freq() // 1_000_000))
 
     from drivers.keypad import Keypad, SELECT, UP, DOWN
-    from drivers.sdi12 import SDI12
     from drivers.battery import Battery
-    from drivers.sht40 import SHT40
     from drivers.ble import BLEUart
-    sht = SHT40(i2c, pinmap.SHT40_ADDR)
     kp = Keypad()
     kp.led_on()                 # Keypad() resets the LED pin; turn it back on
     if power.woke_from_deep_sleep():
@@ -374,11 +494,8 @@ def main():
         kp.wait_release(2000)   # the wake-up key press must not act as a command
     bat = Battery(pinmap.BATTERY_ADC, pinmap.BATTERY_DIVIDER)
     update_battery(bat)
-    sdi = SDI12(pinmap.SDI12_UART_ID, pinmap.SDI12_TX, pinmap.SDI12_RX,
-                pinmap.SDI12_DIR, pinmap.SDI12_INVERTED, pinmap.NEN_12V,
-                pinmap.SDI12_DIR_TX_LEVEL)      # sensor supply starts OFF
 
-    wait = BOOT_MIN_MS - time.ticks_diff(time.ticks_ms(), _T0)
+    wait = (notice_ms if notice else BOOT_MIN_MS) - time.ticks_diff(time.ticks_ms(), _T0)
     if wait > 0:
         time.sleep_ms(wait)
     draw_ready(d)
@@ -388,6 +505,8 @@ def main():
         name = BLEUart.with_serial(name)
     ble = BLEUart(name)         # advertises from now on, also in standby
     log("BLE advertising as '%s'" % ble.name)
+    if ota.mark_valid():        # first boot of a new image that got this far: keep it
+        log("firmware image marked valid")
     last_activity = time.ticks_ms()
     standby = False
     vals = air = None           # last measurement, shown on the result pages
@@ -465,6 +584,35 @@ def main():
                 redraw()                # new units / mode show at once
             ble.send(reply)
             log("BLE reply %s" % reply)
+            if cmd[:14].upper().startswith("{OTA") and reply == "{OK}" and not standby:
+                if "BEGIN" in cmd[:14].upper():
+                    draw_message(d, "Updating", "do not power off")
+                elif OTA_REBOOT:
+                    draw_message(d, "Restarting", "")
+            if OTA_REBOOT:
+                time.sleep_ms(500)              # let the reply go out
+                ble.deinit()
+                machine.reset()                 # hard reset: boots the new image
+
+            if LOG_REQUEST:
+                # {MOD,L,count,duration}: first reading now, then sleep between readings
+                count, duration = LOG_REQUEST
+                LOG_REQUEST = None
+                if standby:
+                    wake()
+                draw_message(d, *LOG_STARTED)
+                t_shown = time.ticks_ms()
+                state = datalog.start(count, duration)
+                log("logging started: %d readings over %d s" % (count, duration))
+                if log_reading(state, sht, sdi):
+                    # keep the message up LOG_STARTED_MS in total (also lets the reply go out)
+                    left = LOG_STARTED_MS - time.ticks_diff(time.ticks_ms(), t_shown)
+                    time.sleep_ms(max(300, left))
+                    d.poweroff()
+                    kp.led_off()
+                    ble.deinit()
+                    power.deep_sleep(timer_ms=datalog.next_delay_ms(state))
+                datalog.clear()                 # count is at least 2, never reached
 
         key = kp.get_key()
         if key:
