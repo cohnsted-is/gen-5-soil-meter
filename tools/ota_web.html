@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Earth Scout OTA test</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 34rem; margin: 1.5rem auto; padding: 0 1rem; }
+  button { font-size: 1rem; padding: .6rem 1rem; margin: .3rem 0; }
+  progress { width: 100%; height: 1.4rem; }
+  pre { background: #f3f3f3; padding: .6rem; overflow: auto; max-height: 16rem; font-size: .8rem; }
+  label { display: block; margin: .4rem 0; }
+</style>
+</head>
+<body>
+<h2>Earth Scout firmware transfer</h2>
+<p>Same protocol as <code>tools/ota_push.py</code> (see docs/ota.md). Needs Chrome or Edge with Web Bluetooth
+(Windows, macOS, Linux, Android; not iOS) and a page served over HTTPS or from <code>localhost</code>
+(<code>python -m http.server 8000</code> in the tools folder, then open http://localhost:8000/ota_web.html).</p>
+
+<label>Firmware .bin: <input type="file" id="file"></label>
+<label>or random test data, bytes: <input type="number" id="rand" value="1000000" min="1000" step="1000"></label>
+<label><input type="checkbox" id="test" checked> Test only (verify, do not install or reboot)</label>
+<button id="go">Connect and send</button>
+<progress id="bar" max="100" value="0"></progress>
+<div id="stat"></div>
+<pre id="log"></pre>
+
+<script>
+const NUS = "6e400001-b5a3-f393-e0a9-e50e24dcca9e", NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+      NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+const OTA = "7c5b0001-6b1e-4c3e-9a52-2e5c0a7d0001", OTA_DATA = "7c5b0002-6b1e-4c3e-9a52-2e5c0a7d0001",
+      OTA_ACK = "7c5b0003-6b1e-4c3e-9a52-2e5c0a7d0001";
+const ERRORS = ["VALUE", "NOOTA", "SIZE", "STATE", "OFFSET", "HASH"];
+const WINDOW = 16384, PAYLOAD = 239;      // 247-byte MTU: 244 - 6 header bytes (Chrome negotiates the MTU itself)
+const $ = id => document.getElementById(id);
+const log = s => { $("log").textContent += s + "\n"; $("log").scrollTop = 1e9; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function sha256hex(bytes) {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return [...d].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  try { await run(); } catch (e) { log("ERROR: " + e.message); }
+  $("go").disabled = false;
+};
+
+async function run() {
+  let image;
+  const test = $("test").checked;
+  if ($("file").files.length) image = new Uint8Array(await $("file").files[0].arrayBuffer());
+  else {
+    image = new Uint8Array(+$("rand").value);
+    for (let i = 0; i < image.length; i += 65536) crypto.getRandomValues(image.subarray(i, i + 65536));
+    if (!test) throw new Error("choose a firmware file, or tick 'Test only' for random data");
+  }
+  const sha = await sha256hex(image);
+  log(`image ${image.length} bytes, sha256 ${sha}${test ? " (TEST)" : ""}`);
+
+  const dev = await navigator.bluetooth.requestDevice({
+    filters: [{ namePrefix: "Earth Scout" }], optionalServices: [NUS, OTA] });
+  log("connecting to " + dev.name);
+  const server = await dev.gatt.connect();
+  const nus = await server.getPrimaryService(NUS), ota = await server.getPrimaryService(OTA);
+  const rx = await nus.getCharacteristic(NUS_RX), tx = await nus.getCharacteristic(NUS_TX);
+  const data = await ota.getCharacteristic(OTA_DATA), ack = await ota.getCharacteristic(OTA_ACK);
+
+  let text = "", replies = [], waiter = null;
+  tx.addEventListener("characteristicvaluechanged", e => {
+    text += new TextDecoder().decode(e.target.value);
+    let i;
+    while ((i = text.indexOf("}")) >= 0) {
+      replies.push(text.slice(text.indexOf("{"), i + 1)); text = text.slice(i + 1);
+    }
+    if (waiter) waiter();
+  });
+  let acked = 0, rewind = null, error = null, ackWake = null;
+  ack.addEventListener("characteristicvaluechanged", e => {
+    const v = e.target.value, status = v.getUint8(0), value = v.getUint32(1, true);
+    if (status === 0) acked = Math.max(acked, value);
+    else if (status === 1) { rewind = value; acked = Math.max(acked, value); }
+    else error = ERRORS[value] || String(value);
+    if (ackWake) ackWake();
+  });
+  await tx.startNotifications();
+  await ack.startNotifications();
+
+  async function ask(cmd, timeoutMs = 10000) {
+    replies = [];
+    const b = new TextEncoder().encode(cmd);
+    for (let i = 0; i < b.length; i += 20) await rx.writeValueWithoutResponse(b.slice(i, i + 20));
+    const t0 = Date.now();
+    while (!replies.length) {
+      if (Date.now() - t0 > timeoutMs) throw new Error("no answer to " + cmd.slice(0, 30));
+      await new Promise(r => { waiter = r; setTimeout(r, 200); });
+    }
+    return replies.shift();
+  }
+
+  log("firmware now: " + await ask("{FWV}"));
+  const r = await ask(`{OTA, BEGIN, ${image.length}, ${sha}${test ? ", T" : ""}}`);
+  if (r !== "{OK}") throw new Error("BEGIN refused: " + r);
+
+  const t0 = performance.now();
+  let sent = 0, lastAcked = 0, lastProgress = performance.now();
+  while (acked < image.length) {
+    if (error) throw new Error("board reported error " + error);
+    if (rewind !== null) { sent = rewind; rewind = null; }
+    while (sent < image.length && sent - acked < WINDOW && rewind === null) {
+      const n = Math.min(PAYLOAD, image.length - sent), f = new Uint8Array(6 + n);
+      new DataView(f.buffer).setUint32(0, sent, true); new DataView(f.buffer).setUint16(4, n, true);
+      f.set(image.subarray(sent, sent + n), 6);
+      await data.writeValueWithoutResponse(f);
+      sent += n;
+    }
+    await new Promise(r => { ackWake = r; setTimeout(r, 500); });
+    if (acked > lastAcked) {
+      lastAcked = acked; lastProgress = performance.now();
+      const el = (performance.now() - t0) / 1000;
+      $("bar").value = acked * 100 / image.length;
+      $("stat").textContent = `${acked} / ${image.length} bytes, ${(acked / 1024 / el).toFixed(1)} KB/s`;
+    } else if (performance.now() - lastProgress > 2000) {
+      log("no ack for 2 s: resending from " + acked); sent = acked; lastProgress = performance.now();
+    }
+  }
+  const el = (performance.now() - t0) / 1000;
+  log(`transfer ${el.toFixed(1)} s, ${(image.length / 1024 / el).toFixed(1)} KB/s; verifying on the board...`);
+  const e = await ask(`{OTA, END${test ? ", T" : ""}}`, 60000);
+  log("END: " + e);
+  log(e === "{OK}" ? (test ? "test transfer OK, nothing installed" : "done: the board restarts into the new firmware")
+                   : "FAILED");
+}
+</script>
+</body>
+</html>

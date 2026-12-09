@@ -56,9 +56,20 @@ the SHT40 (air temp/RH), shows the values on the OLED, and answers text commands
   interrupts a wake-up. Not downloadable over BLE yet.
 - `power.py` – deep sleep (keys, plus an optional timer for logging).
   Output pins are held through sleep; any key wakes it via ext1 and restarts the firmware (`release_holds()` runs first).
-- `ota.py` – OTA firmware update into the idle app slot (`{OTA, BEGIN|DATA|END|ABORT, ...}`), see `docs/ota.md`.
-  Needs a two-slot partition table (`build/`, `tools/build_firmware.sh`; custom MicroPython build, flashed once
-  over USB). Prepared offline, host-tested (`python tools/test_ota_host.py`), NOT yet run on the board.
+- `ota.py` – OTA firmware update, see `docs/ota.md`. **Plan:** the whole MicroPython image (firmware frozen in via
+  `manifest.py`) is written into the idle app slot of a two-slot partition table (ota_0/ota_1, 3 MB each, `vfs` ~9.9 MB),
+  verified by SHA-256 read back from flash, then `set_boot()` + hard reset; rollback is enabled and `main()` calls
+  `ota.mark_valid()` once BLE is up. The running slot is never written. Goal: update in under 5 minutes.
+  - Needs a custom MicroPython build (`build/`, `tools/build_firmware.sh`), flashed once over USB (wipes the filesystem).
+  - Control: `{OTA, BEGIN, size, sha256[, T]}`, `{OTA, END[, T]}`, `{OTA, ABORT}` as text on the Nordic UART link;
+    refused while logging (`BUSY`) or below `OTA_MIN_BATTERY_V` (`BATT`).
+  - Image data: binary frames (u32 offset, u16 length, data) on a separate BLE OTA service (`drivers/ble.py`,
+    MTU 247), 16 KB window, acks (u8 status, u32 value) about every 4 KB, GAP/resend on loss. Drained in the main loop.
+  - Transfer test: `T` = verify only, no install/reboot; on a stock single-app build the data is just received and hashed.
+  - Senders: `tools/ota_push.py` (PC, bleak; `--test --test-size N`) and `tools/ota_web.html` (Web Bluetooth). The mobile
+    app must implement the same protocol.
+  - Status: host-tested (`python tools/test_ota_host.py`), NOT yet run on the board; speed, build files and the vfs
+    partition entry are unverified. Open: authenticity (Secure Boot v2 / flash encryption, undecided).
 - `drivers/` – `sdi12`, `sht40`, `battery`, `keypad`, `ssd1306`, `ble`, plus the planned `sharp_lcd`/`backlight`;
   `icons.py` names the glyphs of the `special_characters` icon font; `times_*`/`roboto_slab_*` are fonts.
 - `version.py` – `FIRMWARE_VERSION` (reported by `{FWV}` and shown on the boot screen; bump on releases).

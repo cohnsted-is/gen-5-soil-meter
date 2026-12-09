@@ -18,7 +18,6 @@ import machine
 from machine import Pin, I2C
 
 import pinmap
-import binascii
 import datalog
 import ota
 import settings
@@ -246,7 +245,9 @@ def handle_command(cmd, bat, ble):
         {MOD}                  current mode            -> {OK, O} or {OK, M}
         {MOD, M} / {MOD, O}    Meter+ / On-Demand mode -> {OK}
         {MOD, L, 10, 3600}     logging: 10 readings over 3600 s -> {OK}, then logs and sleeps
-        {OTA, BEGIN, size, sha256} / {OTA, DATA, offset, base64} / {OTA, END} / {OTA, ABORT}
+        {OTA, BEGIN, size, sha256[, T]} / {OTA, END[, T]} / {OTA, ABORT}   (T = transfer test: no reboot;
+                               without an idle slot the data is only hashed, not stored)
+                               (image data: binary BLE characteristic)
                                firmware update, see ota.py and docs/ota.md
         {MES}                  measure (switches to Meter+ mode first)
         {RTC, 1796687051}      set the clock (unix time, UTC) -> {OK}
@@ -370,22 +371,26 @@ def take_measurement(sdi):
 
 
 def ota_command(args, bat):
-    """{OTA, BEGIN, size, sha256}, {OTA, DATA, offset, base64}, {OTA, END}, {OTA, ABORT}.
-    One request at a time: the phone waits for each reply before the next chunk."""
+    """{OTA, BEGIN, size, sha256}, {OTA, END}, {OTA, ABORT}. The image itself arrives as
+    binary frames on the OTA data characteristic (drained in the main loop, see ota.py)."""
     global OTA_REBOOT
     sub, n = args[0].upper(), len(args)
     try:
-        if sub == "BEGIN" and n == 3:
+        if sub == "BEGIN" and n in (3, 4):
             if datalog.load():
                 return "{ERR, BUSY}"            # a logging session is running
-            if bat.voltage() < OTA_MIN_BATTERY_V:
+            test = n == 4 and args[3].upper() == "T"    # {OTA, BEGIN, size, sha, T}: transfer test
+            if n == 4 and not test:
+                return "{ERR, ARGS}"
+            if not test and bat.voltage() < OTA_MIN_BATTERY_V:
                 return "{ERR, BATT}"
-            _updater.begin(int(args[1]), args[2])
+            _updater.begin(int(args[1]), args[2], test)
             log("OTA begin: %d bytes" % _updater.size)
             return "{OK}"
-        if sub == "DATA" and n == 3:
-            _updater.write(int(args[1]), binascii.a2b_base64(args[2]))
-            return "{OK, %d}" % _updater.written    # bytes stored so far, to resync
+        if sub == "END" and n == 2 and args[1].upper() == "T":
+            _updater.end(arm=False)             # transfer test: verified, but not armed, no reboot
+            log("OTA test transfer verified")
+            return "{OK}"
         if sub == "END" and n == 1:
             _updater.end()
             OTA_REBOOT = True                   # the main loop resets after the reply
@@ -514,6 +519,7 @@ def main():
     screen = "ready"            # what is on the display: ready / result / fail
     phone = False
     sleep_since = last_activity     # start of the standby period (deep sleep timer)
+    ota_pct = 0                     # progress shown during a firmware update
 
     def redraw():
         if screen == "result":
@@ -559,6 +565,24 @@ def main():
             log("phone %s" % ("connected" if phone else "disconnected"))
             if not standby:
                 redraw()
+        if _updater.active:
+            # firmware image frames: store them and ack; no sleeping while data is queued
+            raw = ble.read_ota()
+            while raw is not None:
+                ack = _updater.feed(raw)
+                if ack:
+                    ble.send_ota_ack(ack)
+                raw = ble.read_ota()
+                last_activity = now
+            pct = _updater.written * 100 // _updater.size if _updater.size else 0
+            if pct >= ota_pct + 10 and not standby:
+                ota_pct = pct
+                draw_message(d, "Updating", "%d %%" % pct)
+            if not phone:
+                _updater.abort()                # the phone went away: forget the partial image
+                log("OTA aborted: phone disconnected")
+                if not standby:
+                    redraw()
         cmd = ble.read_command()
         if phone or cmd:
             sleep_since = now           # a connected phone keeps the board awake
@@ -586,7 +610,8 @@ def main():
             log("BLE reply %s" % reply)
             if cmd[:14].upper().startswith("{OTA") and reply == "{OK}" and not standby:
                 if "BEGIN" in cmd[:14].upper():
-                    draw_message(d, "Updating", "do not power off")
+                    ota_pct = 0
+                    draw_message(d, "Updating", "0 %")
                 elif OTA_REBOOT:
                     draw_message(d, "Restarting", "")
             if OTA_REBOOT:
@@ -654,8 +679,8 @@ def main():
             else:
                 kp.led_off()
             time.sleep_ms(20)
-        else:
-            time.sleep_ms(10)
+        elif not _updater.active:
+            time.sleep_ms(10)               # during an update: poll flat out, data arrives in bursts
 
 
 def show_error(e):

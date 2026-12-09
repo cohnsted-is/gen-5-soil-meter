@@ -2,8 +2,8 @@
 
 **Status: prepared offline, nothing of this has run on the board yet.** The firmware side (`ota.py`,
 `{OTA, ...}` commands in `main.py`) is host-tested against a fake partition (`tools/test_ota_host.py`).
-The build files (`build/`, `tools/build_firmware.sh`) and the PC push tool (`tools/ota_push.py`) are
-drafts that still have to be run once.
+The build files (`build/`, `tools/build_firmware.sh`) and the PC/Web Bluetooth push tools
+(`tools/ota_push.py`, `tools/ota_web.html`) are drafts that still have to be run once.
 
 ## Why a custom build
 
@@ -52,19 +52,57 @@ pip install bleak
 python tools/ota_push.py dist/micropython.bin --name "Earth Scout"
 ```
 
-Protocol (text commands over the same Nordic UART link; **one request in flight, wait for each reply**):
+### Testing the transfer (no mobile app, no install)
 
-| command | reply | notes |
+| tool | where | how |
 |---|---|---|
-| `{OTA, BEGIN, size, sha256hex}` | `{OK}` | picks the idle slot; display shows "Updating" |
-| `{OTA, DATA, offset, base64}` | `{OK, bytes_stored}` | offset must equal bytes stored; the last chunk may be repeated |
-| `{OTA, END}` | `{OK}` | checks SHA-256 of the stream **and of what was read back from flash**, arms the new slot, resets |
-| `{OTA, ABORT}` | `{OK}` | forget a half-written update |
+| `tools/ota_push.py` | PC with Bluetooth LE (Windows/Linux/macOS), Python + `pip install bleak` | `python tools/ota_push.py --test --test-size 1700000` |
+| `tools/ota_web.html` | Chrome/Edge with Web Bluetooth: PC, or an Android phone if the page is served over HTTPS (not iOS) | `python -m http.server 8000` in `tools/`, open `http://localhost:8000/ota_web.html` |
 
-Errors: `{ERR, BUSY}` (a logging session is running), `BATT` (battery under `OTA_MIN_BATTERY_V`, 3.8 V),
-`NOOTA` (no idle slot: single-app layout), `SIZE`, `OFFSET`, `HASH`, `VERIFY`, `STATE`, `VALUE`, `ARGS`.
-Use chunks of about 512 image bytes (about 700 base64 characters; the BLE receive buffer is 1024 bytes).
-Expect a few minutes for a ~2 MB image.
+`--test` sends random data (or a real `.bin`) and has the board check its SHA-256, but **does not install
+or reboot**. It also works on the *stock single-app firmware* (the data is received and hashed, not stored),
+so the BLE speed can be measured before the custom build exists. On a two-slot build a test also writes the
+idle slot and verifies it by reading it back. Generic BLE apps (nRF Connect, LightBlue) cannot do this: they
+can only write a few bytes by hand, not stream a 1.7 MB file.
+
+### Protocol
+
+Control uses the text commands on the Nordic UART link; the image itself goes over a separate **binary**
+OTA service (`7C5B0001-6B1E-4C3E-9A52-2E5C0A7D0001`), because base64 text with one request in flight
+needs several minutes.
+
+| command (Nordic UART) | reply | notes |
+|---|---|---|
+| `{OTA, BEGIN, size, sha256hex}` | `{OK}` | picks the idle slot; display shows "Updating" and the progress |
+| `{OTA, BEGIN, size, sha256hex, T}` | `{OK}` | transfer test (see above) |
+| `{OTA, END}` | `{OK}` | reads the slot back from flash, checks its SHA-256, arms the new slot, resets |
+| `{OTA, END, T}` | `{OK}` | test: verifies, does not arm or reset |
+| `{OTA, ABORT}` | `{OK}` | forget a half-written update (also done when the phone disconnects) |
+
+Data (write without response to `...0002`): frames `u32 LE offset | u16 LE length | data`, one or more per
+write; use the largest payload the MTU allows (MTU 247 -> 239 image bytes). Keep up to **16 KB in flight**.
+Acks (notify on `...0003`), 5 bytes `u8 status | u32 LE value`:
+
+| status | meaning |
+|---|---|
+| 0 | OK: `value` bytes are stored. Sent about every 4 KB and at the end. |
+| 1 | GAP: a frame was lost, resend from offset `value` |
+| 2 | ERR: `value` indexes `VALUE, NOOTA, SIZE, STATE, OFFSET, HASH`; the update is aborted |
+
+If acks stop for ~2 s, resend from the last acked offset: data the board already has is ignored and answered
+with a fresh ack. When everything is acked, send `{OTA, END}` and wait up to 60 s (it hashes the slot).
+
+Text errors: `{ERR, BUSY}` (a logging session is running), `BATT` (battery under `OTA_MIN_BATTERY_V`, 3.8 V),
+`NOOTA`, `SIZE`, `HASH`, `STATE`, `VALUE`, `ARGS`.
+
+### Speed (target: under 5 minutes)
+
+A ~1.7 MB image needs about 6 KB/s to fit in 5 minutes. Windowed binary frames over BLE normally reach tens of
+KB/s (roughly 20-60 s for the image); the old text/base64 stop-and-wait design was about 3-5 KB/s, which is
+why it was replaced. The limits are the connection interval chosen by the phone/PC and flash writes
+(~50 ms per 4 KB block, buffered by the window). **Not measured on the board yet**; run the `--test`
+transfer and read the KB/s figure. Possible further steps if it is too slow: raise the CPU clock during the
+update, send the image deflate-compressed, or update only the changed part.
 
 ## Safety
 
@@ -83,4 +121,7 @@ Expect a few minutes for a ~2 MB image.
   Those eFuse steps are irreversible and not done here. At minimum require a bonded BLE connection.
 - Verify on the bench: the vfs partition entry, the board variant files, that `micropython.bin` fits
   in 3 MB, the real chunk speed over BLE, rollback by sending an image that crashes at start.
-- `ota_push.py` is untested (needs `bleak`); the mobile app has to implement the same sequence.
+- `ota_push.py` and `ota_web.html` are untested on hardware (the protocol itself is host-tested with lost
+  frames, lost acks and joined frames in `tools/test_ota_host.py`); the mobile app has to implement the
+  same sequence. Whether Windows/Android negotiate the 247-byte MTU and which connection interval they
+  pick decides the real speed.

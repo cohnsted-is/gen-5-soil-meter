@@ -115,8 +115,127 @@ def flaky(blk, buf):                    # flash returns a wrong byte on read-bac
     if blk == 3:
         buf[0] ^= 0xFF
 p.readblocks = flaky
-expect_err("flash read-back mismatch", u.end, "VERIFY")
+expect_err("flash read-back mismatch", u.end, "HASH")
 check("set_boot NOT called after a failed read-back", not p.boot_set)
+
+# overlapping resend: a chunk that starts before what is stored keeps only its new part
+p = FakePartition(0x300000)
+u = ota.Updater(p)
+u.begin(len(image), sha)
+u.write(0, image[:1000])
+check("overlap: new part stored", u.write(500, image[500:1500]) and u.written == 1500)
+check("old data reports stale", u.write(0, image[:1000]) is False)
+u.write(1500, image[1500:])
+u.end()
+check("overlapping resends give the right image", bytes(p.data[:len(image)]) == image)
+
+
+# ---- windowed binary transfer over a lossy link (what ota_push.py / the app do) ----
+import random
+import struct
+
+
+def frame(off, data):
+    return struct.pack("<IH", off, len(data)) + data
+
+
+def transfer(image, mtu_payload, window, loss, seed, join=False):
+    """Sender with a sliding window against Updater.feed(); frames and acks are dropped
+    with probability `loss`. Returns (updater, partition, rounds)."""
+    rnd = random.Random(seed)
+    p = FakePartition(0x300000)
+    u = ota.Updater(p)
+    u.begin(len(image), hashlib.sha256(image).hexdigest())
+    acked = 0           # what the board confirmed
+    sent = 0            # next offset to send
+    rounds = 0
+    while acked < len(image):
+        rounds += 1
+        assert rounds < 100000, "transfer does not converge"
+        acks = []
+        batch = b""
+        while sent < len(image) and sent - acked < window:
+            piece = image[sent:sent + mtu_payload]
+            fr = frame(sent, piece)
+            sent += len(piece)
+            if rnd.random() < loss:
+                continue                        # lost on the air
+            if join:
+                batch += fr
+            else:
+                a = u.feed(fr)
+                if a:
+                    acks.append(a)
+        if join and batch:
+            a = u.feed(batch)
+            if a:
+                acks.append(a)
+        if not acks:                            # nothing came back: sender timeout, resend from acked
+            sent = acked
+            if u.active:                        # a resend of old data makes the board ack again
+                a = u.feed(frame(max(0, acked - 1), image[max(0, acked - 1):acked] or b""))
+                if a:
+                    acks.append(a)
+        for a in acks:
+            if rnd.random() < loss:
+                continue                        # ack lost
+            status, value = struct.unpack("<BI", a)
+            if status == ota.ACK_OK:
+                acked = max(acked, value)
+            elif status == ota.ACK_GAP:
+                sent = value                    # rewind to what the board expects
+                acked = max(acked, value)
+            else:
+                raise AssertionError("board error %s" % ota.ERRORS[value])
+    u.end()
+    return u, p, rounds
+
+
+img = os.urandom(300_000)
+for name, kw in (("clean link", dict(loss=0.0)),
+                 ("5 % loss", dict(loss=0.05)),
+                 ("20 % loss", dict(loss=0.2)),
+                 ("5 % loss, frames joined", dict(loss=0.05, join=True))):
+    u, p, rounds = transfer(img, 239, 16384, seed=1, **kw)
+    check("windowed transfer, %s (%d rounds)" % (name, rounds),
+          bytes(p.data[:len(img)]) == img and p.boot_set)
+
+# a frame for a different size than announced -> ACK_ERR, update aborted
+p = FakePartition(0x300000)
+u = ota.Updater(p)
+u.begin(1000, hashlib.sha256(b"x" * 1000).hexdigest())
+a = u.feed(frame(0, b"x" * 1200))
+check("oversize frame -> ACK_ERR SIZE", struct.unpack("<BI", a) == (ota.ACK_ERR, ota.ERRORS.index("SIZE")) and not u.active)
+
+# ack cadence: about one ack per ACK_EVERY bytes, one at the very end
+p = FakePartition(0x300000)
+u = ota.Updater(p)
+u.begin(len(img), hashlib.sha256(img).hexdigest())
+n_acks = sum(1 for off in range(0, len(img), 239) if u.feed(frame(off, img[off:off + 239])))
+check("ack count (%d for %d bytes)" % (n_acks, len(img)), len(img) // (ota.ACK_EVERY + 239) <= n_acks <= len(img) // ota.ACK_EVERY + 1)
+
+# test mode: verified but the boot slot is not changed
+p = FakePartition(0x300000)
+u = ota.Updater(p)
+u.begin(len(image), sha)
+push(u, image, 500)
+u.end(arm=False)
+check("end(arm=False) verifies without set_boot", not p.boot_set and not u.active)
+
+# test transfer on a single-slot board: received and hashed, never stored or armed
+u = ota.Updater()
+u.begin(len(image), sha, test=True)
+push(u, image, 500)
+u.end(arm=False)
+check("sink test transfer verifies the stream hash", not u.active)
+u = ota.Updater()
+u.begin(len(image), sha, test=True)
+push(u, image, 500)
+expect_err("sink transfer cannot be armed", u.end, "NOOTA")
+u = ota.Updater()
+u.begin(len(image), sha, test=True)
+push(u, bytes(b ^ 1 if i == 7 else b for i, b in enumerate(image)), 500)
+expect_err("sink transfer detects corruption", lambda: u.end(arm=False), "HASH")
 
 # no OTA slots: esp32 is not importable here, so begin() without a partition fails cleanly
 u = ota.Updater()

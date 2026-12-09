@@ -27,8 +27,18 @@ _NUS_RX = (bluetooth.UUID("6E400002-B5A3-F393-E0A9-E50E24DCCA9E"),
            _FLAG_WRITE | _FLAG_WRITE_NO_RESPONSE)
 _NUS_SERVICE = (_NUS_UUID, (_NUS_TX, _NUS_RX))
 
+# OTA firmware transfer: raw binary frames in, 5-byte acks out (frame format: see ota.py)
+_OTA_UUID = bluetooth.UUID("7C5B0001-6B1E-4C3E-9A52-2E5C0A7D0001")
+_OTA_DATA = (bluetooth.UUID("7C5B0002-6B1E-4C3E-9A52-2E5C0A7D0001"),
+             _FLAG_WRITE_NO_RESPONSE | _FLAG_WRITE)
+_OTA_ACK = (bluetooth.UUID("7C5B0003-6B1E-4C3E-9A52-2E5C0A7D0001"), _FLAG_NOTIFY)
+_OTA_SERVICE = (_OTA_UUID, (_OTA_DATA, _OTA_ACK))
+
 _ADV_INTERVAL_US = 250_000      # slower advertising = less radio power
-_RX_MAX = 1024                  # bytes kept while waiting for a full command (OTA data chunks)
+_RX_MAX = 256                   # bytes kept while waiting for a full command
+_OTA_BUF = 2048                 # OTA data characteristic buffer
+_OTA_QUEUE_MAX = 128            # received OTA writes waiting for the main loop (~30 KB)
+_PREFERRED_MTU = 247            # larger MTU = more image bytes per packet (the phone decides)
 _DEFAULT_MTU = 23               # notification payload = MTU - 3
 
 
@@ -44,10 +54,17 @@ class BLEUart:
         self._ble = bluetooth.BLE()
         self._ble.active(True)
         self._ble.config(gap_name=self.name)
+        try:
+            self._ble.config(mtu=_PREFERRED_MTU)
+        except (ValueError, OSError):
+            pass                                        # keep the default MTU
         self._ble.irq(self._irq)
-        ((self._tx, self._rx),) = self._ble.gatts_register_services((_NUS_SERVICE,))
+        ((self._tx, self._rx), (self._od, self._oa)) = self._ble.gatts_register_services(
+            (_NUS_SERVICE, _OTA_SERVICE))
         self._ble.gatts_set_buffer(self._rx, _RX_MAX, True)     # append mode
+        self._ble.gatts_set_buffer(self._od, _OTA_BUF, True)
         self._conn = None
+        self._ota_q = []                # raw OTA writes, in arrival order
         self._buf = bytearray()
         self._mtu = _DEFAULT_MTU
         # advertising data: flags + name; scan response: the NUS service UUID
@@ -82,12 +99,16 @@ class BLEUart:
         if event == _IRQ_CENTRAL_CONNECT:
             self._conn = data[0]
             self._buf = bytearray()
+            self._ota_q = []
             self._mtu = _DEFAULT_MTU
         elif event == _IRQ_CENTRAL_DISCONNECT:
             self._conn = None
             self._advertise()
         elif event == _IRQ_GATTS_WRITE:
-            if data[1] == self._rx:
+            if data[1] == self._od:
+                if len(self._ota_q) < _OTA_QUEUE_MAX:   # a full queue drops: the phone resyncs on the GAP ack
+                    self._ota_q.append(self._ble.gatts_read(self._od))
+            elif data[1] == self._rx:
                 chunk = self._ble.gatts_read(self._rx)
                 if len(self._buf) + len(chunk) <= _RX_MAX:
                     self._buf += chunk
@@ -123,6 +144,26 @@ class BLEUart:
         try:
             for i in range(0, len(data), step):
                 self._ble.gatts_notify(self._conn, self._tx, data[i:i + step])
+        except OSError:
+            return False
+        return True
+
+    @property
+    def mtu(self):
+        return self._mtu
+
+    def read_ota(self):
+        """Next raw OTA data write (bytes), or None."""
+        if self._ota_q:
+            return self._ota_q.pop(0)
+        return None
+
+    def send_ota_ack(self, frame):
+        """Notify a 5-byte OTA ack. False if not connected or the stack is busy."""
+        if self._conn is None:
+            return False
+        try:
+            self._ble.gatts_notify(self._conn, self._oa, frame)
         except OSError:
             return False
         return True
