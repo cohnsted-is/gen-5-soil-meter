@@ -69,7 +69,7 @@ LOG_INTERRUPTED = ("Logging", "Interrupted")
 LOG_STARTED_MS = 10000      # "Logging Started" stays up this long, then display off + sleep
 LOG_DONE_MS = 10000         # "Logging Complete" after the last reading, then display off + sleep
 LOG_DONE_AGAIN_MS = 5000    # same notice on a later key press / power-on
-LOG_PROGRESS_MS = 5000      # "Logging  n out of m" after a key press during a session
+LOG_PROGRESS_MS = 5000      # "Logging / n of m done" after a key press during a session
 
 # Standby: after this long without a key press the display turns off and the
 # keypad LED flashes (BLINK_ON_MS every BLINK_PERIOD_MS). Any key wakes it.
@@ -406,13 +406,18 @@ def ota_command(args, bat):
     return "{ERR, ARGS}"
 
 
-def log_reading(state, sht, sdi):
-    """One logging mode reading: SHT40 + TDR, appended to the log file.
+def log_reading(state, sht, sdi, bat):
+    """One logging mode reading: battery + SHT40 + TDR, appended to the log file.
     Returns True while more readings are due."""
     stamp = datalog.begin_reading(state)    # waits for the due time
+    try:
+        batt = bat.voltage()                # at rest, before the sensor's 12 V converter loads it
+    except Exception as e:
+        log("battery error: %r" % e)
+        batt = None
     air = read_air(sht)
     vals = take_measurement(sdi)
-    more = datalog.record(state, stamp, vals, air)
+    more = datalog.record(state, stamp, vals, air, batt)
     log("logged reading %d/%d: %s" % (state["done"], state["count"], vals))
     return more
 
@@ -446,7 +451,9 @@ def main():
     settings.load()             # user settings from settings.json (defaults if none)
     from drivers.sdi12 import SDI12
     from drivers.sht40 import SHT40
+    from drivers.battery import Battery
     sht = SHT40(i2c, pinmap.SHT40_ADDR)
+    bat = Battery(pinmap.BATTERY_ADC, pinmap.BATTERY_DIVIDER)
     sdi = SDI12(pinmap.SDI12_UART_ID, pinmap.SDI12_TX, pinmap.SDI12_RX,
                 pinmap.SDI12_DIR, pinmap.SDI12_INVERTED, pinmap.NEN_12V,
                 pinmap.SDI12_DIR_TX_LEVEL)      # sensor supply starts OFF
@@ -460,16 +467,15 @@ def main():
             machine.freq(CPU_FREQ_MHZ * 1_000_000)
         if power.woke_from_timer():
             # scheduled reading: no display, no BLE; measure, log, sleep again
-            if log_reading(state, sht, sdi):
+            if log_reading(state, sht, sdi, bat):
                 power.deep_sleep(timer_ms=datalog.next_delay_ms(state))
             datalog.clear()             # that was the last reading
             datalog.mark_done()         # a later key press / power-on shows it again
             show_and_sleep(i2c, LOG_DONE, LOG_DONE_MS)      # then keys only
         elif power.woke_from_key():
             # a key during a session: progress for a moment, then back to sleep
-            left = state["count"] - state["done"]
-            log("key during logging, %d of %d readings left" % (left, state["count"]))
-            show_and_sleep(i2c, ("Logging", "%d out of %d" % (left, state["count"])),
+            log("key during logging, %d of %d readings done" % (state["done"], state["count"]))
+            show_and_sleep(i2c, ("Logging", "%d of %d done" % (state["done"], state["count"])),
                            LOG_PROGRESS_MS, datalog.next_delay_ms(state))
         else:
             datalog.clear()             # power cycled or reset during a session
@@ -490,14 +496,12 @@ def main():
         log("cpu %d MHz" % (machine.freq() // 1_000_000))
 
     from drivers.keypad import Keypad, SELECT, UP, DOWN
-    from drivers.battery import Battery
     from drivers.ble import BLEUart
     kp = Keypad()
     kp.led_on()                 # Keypad() resets the LED pin; turn it back on
     if power.woke_from_deep_sleep():
         log("woke from deep sleep")
         kp.wait_release(2000)   # the wake-up key press must not act as a command
-    bat = Battery(pinmap.BATTERY_ADC, pinmap.BATTERY_DIVIDER)
     update_battery(bat)
 
     wait = (notice_ms if notice else BOOT_MIN_MS) - time.ticks_diff(time.ticks_ms(), _T0)
@@ -629,7 +633,7 @@ def main():
                 t_shown = time.ticks_ms()
                 state = datalog.start(count, duration)
                 log("logging started: %d readings over %d s" % (count, duration))
-                if log_reading(state, sht, sdi):
+                if log_reading(state, sht, sdi, bat):
                     # keep the message up LOG_STARTED_MS in total (also lets the reply go out)
                     left = LOG_STARTED_MS - time.ticks_diff(time.ticks_ms(), t_shown)
                     time.sleep_ms(max(300, left))
@@ -637,7 +641,11 @@ def main():
                     kp.led_off()
                     ble.deinit()
                     power.deep_sleep(timer_ms=datalog.next_delay_ms(state))
-                datalog.clear()                 # count is at least 2, never reached
+                datalog.clear()                 # a single reading: the session is already over
+                datalog.mark_done()
+                kp.led_off()
+                ble.deinit()
+                show_and_sleep(i2c, LOG_DONE, LOG_DONE_MS)      # then keys only
 
         key = kp.get_key()
         if key:

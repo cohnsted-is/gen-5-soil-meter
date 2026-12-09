@@ -46,12 +46,14 @@ the SHT40 (air temp/RH), shows the values on the OLED, and answers text commands
   default at every boot, not saved), `{MES}` measure and reply `{OK, VWC, BulkEC, PoreEC, SoilTemp, AirTemp, RH}`
   (always C and uS/cm; switches to Meter+; `{ERR, MEAS}` on failure), `{RES}` resend the last `{MES}` data
   (`{ERR, NODATA}` before the first), `{RTC, unix}` set the clock (UTC), `{MOD, L, count, duration}` start logging.
-- `datalog.py` – logging mode. `{MOD,L,10,3600}`: reading 1 now, last at `duration` s, evenly spaced; between readings
+- `datalog.py` – logging mode. `{MOD,L,10,3600}`: `count` readings, interval = duration / count (10 -> every 360 s), reading 1 now, the last one
+  (count-1) intervals later (min 10 s per reading, count 1..10000); between readings
   the board deep-sleeps (timer + keys). Each timer wake-up (no display/BLE) measures, appends a line to `log.csv`
-  (n, time = unix seconds from the RTC, vwc, bulk_ec, pore_ec, soil_temp, air_temp, rh; `--` if failed) and sleeps again; due times use the
+  (n, time = unix seconds from the RTC, battery_V, vwc, bulk_ec, pore_ec, soil_temp, air_temp, rh; `--` if failed;
+  always C and uS/cm; time is only the real date if `{RTC}` was sent first, else it counts from 2000-01-01) and sleeps again; due times use the
   RTC clock so they do not drift. `logstate.json` exists only during a session; finding it after a non-timer,
   non-key boot = "Logging Interrupted" (log.csv kept, next session overwrites it). A key during a session shows
-  "Logging, N out of M" (N = readings left) for 5 s. After the last reading: "Logging Complete" 10 s, then sleep;
+  "Logging / N of M done" for 5 s. After the last reading: "Logging Complete" 10 s, then sleep;
   the next key/power-on shows it 5 s once more (`logdone` marker). Do not connect mpremote during a session: it
   interrupts a wake-up. Not downloadable over BLE yet.
 - `power.py` – deep sleep (keys, plus an optional timer for logging).
@@ -74,7 +76,7 @@ the SHT40 (air temp/RH), shows the values on the OLED, and answers text commands
   `icons.py` names the glyphs of the `special_characters` icon font; `times_*`/`roboto_slab_*` are fonts.
 - `version.py` – `FIRMWARE_VERSION` (reported by `{FWV}` and shown on the boot screen; bump on releases).
 - `manifest.py` – freeze manifest for building MicroPython with the firmware frozen in. Add new files to it.
-- `selftest.py` – hardware self-test (SHT40, backlight, keypad, OLED, display, SDI-12, battery, BLE, settings).
+- `selftest.py` – hardware self-test (SHT40, backlight, keypad, OLED, display, SDI-12, battery, BLE, settings, datalog).
   The keypad test needs a person to press the 4 keys within 15 s.
 
 ## Power policy

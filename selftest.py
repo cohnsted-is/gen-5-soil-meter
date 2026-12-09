@@ -1,4 +1,4 @@
-"""Board hardware self-test.
+r"""Board hardware self-test.
 
 Runs each component test in isolation. One failure does not stop the others.
 
@@ -59,6 +59,11 @@ def test_settings():
     return settings.test()
 
 
+def test_datalog():
+    import datalog
+    return datalog.test()
+
+
 def test_battery():
     from drivers import battery
     return battery.test()
@@ -76,6 +81,7 @@ TESTS = [
     ("Battery", test_battery),
     ("BLE", test_ble),
     ("Settings", test_settings),
+    ("Datalog", test_datalog),
 ]
 
 
