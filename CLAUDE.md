@@ -70,8 +70,10 @@ the SHT40 (air temp/RH), shows the values on the OLED, and answers text commands
   - Transfer test: `T` = verify only, no install/reboot; on a stock single-app build the data is just received and hashed.
   - Senders: `tools/ota_push.py` (PC, bleak; `--test --test-size N`) and `tools/ota_web.html` (Web Bluetooth). The mobile
     app must implement the same protocol.
-  - Status: host-tested (`python tools/test_ota_host.py`), NOT yet run on the board; speed, build files and the vfs
-    partition entry are unverified. Open: authenticity (Secure Boot v2 / flash encryption, undecided).
+  - Status: host-tested (`python tools/test_ota_host.py`) and run on the board: custom build flashed (`dist/`), `--test`
+    transfer and a real update via `ota_push.py` work (~15.5 KB/s, ~2 min for 1.8 MB, `ota_0` -> `ota_1`, still `ota_1`
+    after a reset). Not tested: rollback with a bad image, update from the phone app, low battery refusal.
+    Open: authenticity (Secure Boot v2 / flash encryption, undecided).
 - `drivers/` – `sdi12`, `sht40`, `battery`, `keypad`, `ssd1306`, `ble`, plus the planned `sharp_lcd`/`backlight`;
   `icons.py` names the glyphs of the `special_characters` icon font; `times_*`/`roboto_slab_*` are fonts.
 - `version.py` – `FIRMWARE_VERSION` (reported by `{FWV}` and shown on the boot screen; bump on releases).

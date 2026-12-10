@@ -1,6 +1,8 @@
 # Over-the-air (OTA) firmware updates
 
-**Status: prepared offline, nothing of this has run on the board yet.** The firmware side (`ota.py`,
+**Status: a full update has run on the board** (PC over BLE, `ota_0` -> `ota_1`, survives a reset, i.e. the
+rollback was cancelled). Not yet tested: rollback with a bad image, an update from the phone, a low battery.
+Older note, partly out of date: prepared offline, nothing of this had run on the board. The firmware side (`ota.py`,
 `{OTA, ...}` commands in `main.py`) is host-tested against a fake partition (`tools/test_ota_host.py`).
 The build files (`build/`, `tools/build_firmware.sh`) and the PC/Web Bluetooth push tools
 (`tools/ota_push.py`, `tools/ota_web.html`) are drafts that still have to be run once.
@@ -100,8 +102,8 @@ Text errors: `{ERR, BUSY}` (a logging session is running), `BATT` (battery under
 A ~1.7 MB image needs about 6 KB/s to fit in 5 minutes. Windowed binary frames over BLE normally reach tens of
 KB/s (roughly 20-60 s for the image); the old text/base64 stop-and-wait design was about 3-5 KB/s, which is
 why it was replaced. The limits are the connection interval chosen by the phone/PC and flash writes
-(~50 ms per 4 KB block, buffered by the window). **Not measured on the board yet**; run the `--test`
-transfer and read the KB/s figure. Possible further steps if it is too slow: raise the CPU clock during the
+(~50 ms per 4 KB block, buffered by the window). **Measured on the board (Windows PC, MTU 247, no
+retries): 15.5 KB/s, 1.7 MB in 107 s; a real 1.8 MB update took 113 s plus the read-back verify.** Possible further steps if it is too slow: raise the CPU clock during the
 update, send the image deflate-compressed, or update only the changed part.
 
 ## Safety
