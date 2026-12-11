@@ -45,14 +45,19 @@ the SHT40 (air temp/RH), shows the values on the OLED, and answers text commands
   More commands: `{MOD}` / `{MOD, M|O}` mode (M = Meter+: keypad disabled, screen "Meter+ Mode"; O = On-Demand, the
   default at every boot, not saved), `{MES}` measure and reply `{OK, VWC, BulkEC, PoreEC, SoilTemp, AirTemp, RH}`
   (always C and uS/cm; switches to Meter+; `{ERR, MEAS}` on failure), `{RES}` resend the last `{MES}` data
-  (`{ERR, NODATA}` before the first), `{RTC, unix}` set the clock (UTC), `{MOD, L, count, duration}` start logging.
-- `datalog.py` – logging mode. `{MOD,L,10,3600}`: `count` readings, interval = duration / count (10 -> every 360 s), reading 1 now, the last one
+  (`{ERR, NODATA}` before the first), `{RTC, unix}` set the clock (UTC), `{MOD, L, log_id, zone_id, count, duration}` start logging.
+- `datalog.py` – logging mode. `{MOD,L,log_id,zone_id,10,3600}`: `count` readings, interval = duration / count (10 -> every 360 s), reading 1 now, the last one
   (count-1) intervals later (min 10 s per reading, count 1..10000); between readings
-  the board deep-sleeps (timer + keys). Each timer wake-up (no display/BLE) measures, appends a line to `log.csv`
-  (n, time = unix seconds from the RTC, battery_V, vwc, bulk_ec, pore_ec, soil_temp, air_temp, rh; `--` if failed;
-  always C and uS/cm; time is only the real date if `{RTC}` was sent first, else it counts from 2000-01-01) and sleeps again; due times use the
+  the board deep-sleeps (timer + keys). `log_id`/`zone_id`: 1..32 printable ASCII chars, none of `, { } / \ : * ? " < > |`
+  (else `{ERR, VALUE}`); the old `{MOD,L,count,duration}` is refused (`{ERR, ARGS}`); `{ERR, EXISTS}` if `<log_id>.txt` exists
+  (logs are never overwritten; the mobile will delete them with a BLE command, not written yet). Both ids are kept in `logstate.json`.
+  Each timer wake-up (no display/BLE) measures and appends one packet line to `<log_id>.txt` (no header):
+  `{{A,board_id,fw,0,0,yy:mm:dd:hh:mm:ss}{H,batt_V,air_C,rh,0,0,0}{S,sensor_id,addr,data}{U,log_id,zone_id,n}}`
+  (board_id = 12 hex MAC; 2 decimals; `--` if failed; S = the sensor's `I!` answer, address and raw `D0!` answer
+  (`0+..+..`); S is left out if the sensor does not answer `I!`, data is `--` if it answered but the measurement failed;
+  the time is UTC and only the real date if `{RTC}` was sent first, else it counts from 2000-01-01) and sleeps again; due times use the
   RTC clock so they do not drift. `logstate.json` exists only during a session; finding it after a non-timer,
-  non-key boot = "Logging Interrupted" (log.csv kept, next session overwrites it). A key during a session shows
+  non-key boot = "Logging Interrupted" (the log file is kept). A key during a session shows
   "Logging / N of M done" for 5 s. After the last reading: "Logging Complete" 10 s, then sleep;
   the next key/power-on shows it 5 s once more (`logdone` marker). Do not connect mpremote during a session: it
   interrupts a wake-up. Not downloadable over BLE yet.

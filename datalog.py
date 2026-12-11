@@ -1,26 +1,36 @@
 """Logging mode: the log file and the session state that survives deep sleep.
 
-A session is {MOD,L,count,duration}: `count` readings spread evenly over
+A session is {MOD,L,log_id,zone_id,count,duration}: `count` readings spread evenly over
 `duration` seconds: the interval is duration / count, the first reading is taken at
 once and the last one (count - 1) intervals later. Between readings the board sleeps; every wake-up the firmware reads,
-appends one line to log.csv, and sleeps again until the next reading is due.
+appends one packet line to <log_id>.txt, and sleeps again until the next reading is due.
 
-logstate.json exists only while a session is running. If the firmware boots
-and finds it without a timer wake-up (power cycle or reset), the session was
-interrupted. log.csv is kept; the next session overwrites it.
+A packet (one line):
+  {{A,board_id,firmware,0,0,yy:mm:dd:hh:mm:ss}{H,battery,air_temp,air_rh,0,0,0}{S,sensor_id,address,data}{U,log_id,zone_id,n}}
+The S section is left out when the sensor does not answer its ID query; if it
+answers but the measurement fails, data is "--". Failed values are "--".
+
+logstate.json (session state incl. log_id and zone_id) exists only while a session
+is running. If the firmware boots and finds it without a timer wake-up (power
+cycle or reset), the session was interrupted. The log file is kept; log files are
+never overwritten: a new session needs a new log_id (the mobile deletes old logs).
 
 Reading n is due at start + n * duration / count, measured against the
 RTC clock (ms resolution), so the readings do not drift by the time they take.
 The sleep ends early (the "lead", self-adjusting) and the firmware waits out the
 rest, so the reading starts on its due time; the log time is that start time.
 """
+import binascii
 import json
+import machine
 import os
 import time
+from version import FIRMWARE_VERSION
 
 STATE_FILE = "logstate.json"
-LOG_FILE = "log.csv"
-HEADER = "n,time,battery_V,vwc,bulk_ec,pore_ec,soil_temp,air_temp,rh\n"
+LOG_FILE = None             # set by start(): "<log_id>.txt"
+MAX_ID_LEN = 32
+BAD_ID_CHARS = ',{}/\\:*?"<>|'      # would break the packet framing or a FAT file name
 MIN_INTERVAL_S = 10         # a reading takes ~3 s plus boot; keep some margin
 MAX_COUNT = 10000
 DEBUG = False               # True: logdbg.csv gets n, lateness (ms), lead (ms) per wake-up
@@ -36,6 +46,28 @@ def valid(count, duration):
     return 1 <= count <= MAX_COUNT and duration >= count * MIN_INTERVAL_S
 
 
+def valid_id(s):
+    """A log or zone id: 1..32 printable ASCII characters, none of , { } / \\ : * ? " < > |"""
+    if not 1 <= len(s) <= MAX_ID_LEN or s[0] == " " or s[-1] == " ":
+        return False
+    for c in s:
+        if not " " <= c <= "~" or c in BAD_ID_CHARS:
+            return False
+    return True
+
+
+def log_file(log_id):
+    return log_id + ".txt"
+
+
+def log_exists(log_id):
+    try:
+        os.stat(log_file(log_id))
+        return True
+    except OSError:
+        return False
+
+
 def _save(state):
     with open(STATE_FILE + ".tmp", "w") as f:
         json.dump(state, f)
@@ -47,7 +79,7 @@ def load():
     try:
         with open(STATE_FILE) as f:
             s = json.load(f)
-        if s["done"] < s["count"]:
+        if s["done"] < s["count"] and s["log_id"] and s["zone_id"]:
             return s
     except (OSError, ValueError, KeyError):
         pass
@@ -64,15 +96,18 @@ def _due_ms(s, n):
     return s["start"] + n * s["duration"] * 1000 // s["count"]
 
 
-def start(count, duration):
-    """Begin a session: empty log file with header, state saved. Returns the state.
+def start(log_id, zone_id, count, duration):
+    """Begin a session: empty <log_id>.txt, state saved. Returns the state.
     The first reading is due now."""
-    with open(LOG_FILE, "w") as f:
-        f.write(HEADER)
+    global LOG_FILE
+    LOG_FILE = log_file(log_id)
+    with open(LOG_FILE, "w"):
+        pass
     if DEBUG:
         with open("logdbg.csv", "w") as f:
             f.write("n,late_ms,lead_ms\n")
-    s = {"count": count, "duration": duration, "done": 0, "start": now_ms(), "lead": LEAD_MS}
+    s = {"log_id": log_id, "zone_id": zone_id, "count": count, "duration": duration,
+         "done": 0, "start": now_ms(), "lead": LEAD_MS}
     _save(s)
     return s
 
@@ -105,20 +140,34 @@ def begin_reading(s):
     return now
 
 
-def record(s, stamp_ms, vals, air, batt=None):
-    """Append the reading (vals = TDR list or None, air = (temp, rh) or None,
-    batt = battery volts or None) taken from stamp_ms (unix ms).
+def packet(s, stamp_ms, sensor_id, sensor_addr, data, air, batt):
+    """The packet line for reading s["done"] + 1.
+    sensor_id = the sensor's I! answer or None (no sensor: S left out), data = its raw
+    D0! answer (e.g. "0+12.3+4.5") or None (failed: "--"), air = (temp C, rh %) or None,
+    batt = volts or None."""
+    t = time.gmtime((stamp_ms + 500) // 1000 - _EPOCH_OFFSET)
+    a = "{A,%s,%s,0,0,%02d:%02d:%02d:%02d:%02d:%02d}" % (
+        binascii.hexlify(machine.unique_id()).decode().upper(), FIRMWARE_VERSION,
+        t[0] % 100, t[1], t[2], t[3], t[4], t[5])
+    h = "{H,%s,%s,%s,0,0,0}" % (
+        "%.2f" % batt if batt else "--",
+        "%.2f" % air[0] if air else "--", "%.2f" % air[1] if air else "--")
+    sec = ""
+    if sensor_id:
+        sec = "{S,%s,%s,%s}" % (sensor_id, sensor_addr, data or "--")
+    u = "{U,%s,%s,%d}" % (s["log_id"], s["zone_id"], s["done"] + 1)
+    return "{" + a + h + sec + u + "}\n"
+
+
+def record(s, stamp_ms, sensor_id, sensor_addr, data, air, batt=None):
+    """Append the reading's packet (see packet()) taken from stamp_ms (unix ms).
     Returns True while more readings are due."""
-    n = s["done"]
-    b = "%.3f" % batt if batt else "--"
-    if vals:
-        soil = "%.1f,%.0f,%.0f,%.1f" % (vals[0], vals[3], vals[4], vals[1])
-    else:
-        soil = "--,--,--,--"
-    a = "%.1f,%.1f" % air if air else "--,--"
+    global LOG_FILE
+    if LOG_FILE is None:                # new wake-up: the name comes from the saved state
+        LOG_FILE = log_file(s["log_id"])
     with open(LOG_FILE, "a") as f:
-        f.write("%d,%d,%s,%s,%s\n" % (n + 1, (stamp_ms + 500) // 1000, b, soil, a))
-    s["done"] = n + 1
+        f.write(packet(s, stamp_ms, sensor_id, sensor_addr, data, air, batt))
+    s["done"] += 1
     _save(s)
     return s["done"] < s["count"]
 
@@ -153,7 +202,8 @@ def test():
     global LOG_FILE, STATE_FILE
     ok = True
     saved = LOG_FILE, STATE_FILE
-    LOG_FILE, STATE_FILE = "t_log.csv", "t_state.json"
+    STATE_FILE = "t_state.json"
+    tfile = "t-log#1.txt"
 
     def check(name, cond):
         nonlocal ok
@@ -169,6 +219,10 @@ def test():
               valid(10, 3600) and valid(1, MIN_INTERVAL_S))
         check("invalid: 0 count, interval < min, too many",
               not valid(0, 100) and not valid(10, 99) and not valid(MAX_COUNT + 1, 10 ** 9))
+        check("ids: letters, digits, specials ok; comma, braces, slash, empty, long bad",
+              valid_id("Z-1_a#b@3 x") and valid_id("a" * 32) and not valid_id("a,b")
+              and not valid_id("a{b") and not valid_id("a}b") and not valid_id("a/b")
+              and not valid_id("") and not valid_id("a" * 33) and not valid_id("a\nb"))
         s = {"count": 10, "duration": 3600, "done": 0, "start": 1000000, "lead": LEAD_MS}
         check("due: first now, then every duration/count, last at (count-1) intervals",
               _due_ms(s, 0) == 1000000 and _due_ms(s, 1) == 1360000
@@ -177,22 +231,30 @@ def test():
         s["done"] = 1
         check("next delay = next due - lead", 0 < next_delay_ms(s) <= 360000 - s["lead"])
         clear()
-        st = start(3, 60)
-        check("start: header, state, first reading due now",
-              read(LOG_FILE) == HEADER and load() is not None and st["done"] == 0
-              and HEADER.split(",")[2] == "battery_V")
-        more = record(st, 1796724000500, [20.0, 19.7, 1.1, 12.0, 34.0], (21.5, 40.5), 4.1234)
-        check("record row with battery", more and read(LOG_FILE).endswith(
-            "1,1796724001,4.123,20.0,12,34,19.7,21.5,40.5\n"))
-        record(st, 1796724020000, None, None, None)
-        check("record failed reading", read(LOG_FILE).endswith("2,1796724020,--,--,--,--,--,--,--\n"))
-        more = record(st, 1796724040000, [1.0, 2.0, 3.0, 4.0, 5.0], (1.0, 2.0), 4.0)
-        check("last reading ends the session", not more and load() is None)
+        clear()
+        st = start("t-log#1", "Zone 7", 3, 60)
+        check("start: empty <log_id>.txt, state with ids, first reading due now",
+              LOG_FILE == tfile and read(tfile) == "" and st["done"] == 0
+              and load()["log_id"] == "t-log#1" and load()["zone_id"] == "Zone 7"
+              and log_exists("t-log#1") and not log_exists("t-log#2"))
+        sid, raw = "014AcclimaTR315H2.690070752", "0+20.0+19.7+1.1+12.0+34.0"
+        board = binascii.hexlify(machine.unique_id()).decode().upper()
+        pre = "{{A,%s,%s,0,0,26:12:08:10:00:01}" % (board, FIRMWARE_VERSION)
+        more = record(st, 1796724000500, sid, "0", raw, (21.5, 40.5), 4.1234)
+        check("packet A H S U", more and read(tfile) == pre
+              + "{H,4.12,21.50,40.50,0,0,0}{S,%s,0,%s}{U,t-log#1,Zone 7,1}}\n" % (sid, raw))
+        record(st, 1796724020000, sid, "0", None, None, None)
+        check("sensor present, data failed; air and battery failed",
+              read(tfile).endswith("{H,--,--,--,0,0,0}{S,%s,0,--}{U,t-log#1,Zone 7,2}}\n" % sid))
+        more = record(st, 1796724040000, None, "0", None, (1.0, 2.0), 4.0)
+        check("no sensor: S left out; last reading ends the session",
+              not more and load() is None and read(tfile).endswith(
+                  "{H,4.00,1.00,2.00,0,0,0}{U,t-log#1,Zone 7,3}}\n"))
     except Exception as e:
         print("[FAIL] error:", e)
         ok = False
     finally:
-        for p in (LOG_FILE, STATE_FILE, STATE_FILE + ".tmp"):
+        for p in (tfile, STATE_FILE, STATE_FILE + ".tmp"):
             try:
                 os.remove(p)
             except OSError:

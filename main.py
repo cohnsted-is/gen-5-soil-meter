@@ -97,7 +97,7 @@ BLE_ICON = icons.BLE_DISCONNECTED       # BLE_CONNECTED while a phone is connect
 #   "M" Meter+: keypad disabled, the phone starts measurements with {MES}.
 MODE = "O"
 LAST_DATA = None        # last {MES} data reply, resent by {RES} (none since power-on)
-LOG_REQUEST = None      # (count, duration) from {MOD,L,count,duration}, started by the main loop
+LOG_REQUEST = None      # (log_id, zone_id, count, duration) from {MOD,L,...}, started by the main loop
 OTA_REBOOT = False      # set when an update is armed: the main loop resets after the reply
 OTA_MIN_BATTERY_V = 3.8 # refuse to start an update below this (3 AA: ~3.8-4.5 V); tune on the bench
 _updater = ota.Updater()
@@ -244,7 +244,8 @@ def handle_command(cmd, bat, ble):
     "take a measurement now" ({MES}); the caller sends the data.
         {MOD}                  current mode            -> {OK, O} or {OK, M}
         {MOD, M} / {MOD, O}    Meter+ / On-Demand mode -> {OK}
-        {MOD, L, 10, 3600}     logging: 10 readings over 3600 s -> {OK}, then logs and sleeps
+        {MOD, L, log_id, zone_id, 10, 3600}   logging: 10 readings over 3600 s into <log_id>.txt
+                               -> {OK}, then logs and sleeps; {ERR, EXISTS} if that log exists
         {OTA, BEGIN, size, sha256[, T]} / {OTA, END[, T]} / {OTA, ABORT}   (T = transfer test: no reboot;
                                without an idle slot the data is only hashed, not stored)
                                (image data: binary BLE characteristic)
@@ -274,16 +275,20 @@ def handle_command(cmd, bat, ble):
         changed = m != MODE
         MODE = m
         return ok, changed
-    if name == "MOD" and nargs == 3 and args[0].upper() == "L":
+    if name == "MOD" and nargs == 5 and args[0].upper() == "L":
+        log_id, zone_id = args[1], args[2]
         try:
-            count, duration = int(args[1]), int(args[2])
+            count, duration = int(args[3]), int(args[4])
         except ValueError:
             return "{ERR, VALUE}", False
-        if not datalog.valid(count, duration):
+        if not (datalog.valid(count, duration) and datalog.valid_id(log_id)
+                and datalog.valid_id(zone_id)):
             return "{ERR, VALUE}", False
-        LOG_REQUEST = (count, duration)
+        if datalog.log_exists(log_id):
+            return "{ERR, EXISTS}", False       # log files are kept until the mobile deletes them
+        LOG_REQUEST = (log_id, zone_id, count, duration)
         return ok, False
-    if name == "MOD" and nargs == 3:
+    if name == "MOD" and nargs == 5:
         return "{ERR, VALUE}", False
     if name == "MES" and nargs == 0:
         changed = MODE != "M"
@@ -370,6 +375,28 @@ def take_measurement(sdi):
         sdi.power_off()
 
 
+def take_log_measurement(sdi):
+    """Like take_measurement() for logging: returns (sensor_id, raw_data).
+    sensor_id = the sensor's I! answer (None: sensor does not answer, no S section),
+    raw_data = its D0! answer such as "0+12.3+4.5", or None if the measurement failed."""
+    try:
+        sid = None
+        for attempt in range(2):
+            sdi.power_on(SENSOR_STARTUP_MS)
+            sid = sdi.identify_raw(SENSOR_ADDR)
+            if sid:
+                break
+            log("sensor ID: no answer (attempt %d)" % (attempt + 1))
+            sdi.power_off()
+            time.sleep_ms(300)
+        if not sid:
+            return None, None
+        vals = sdi.read_measurement(SENSOR_ADDR)
+        return sid, (sdi.raw_data if vals else None)
+    finally:
+        sdi.power_off()
+
+
 def ota_command(args, bat):
     """{OTA, BEGIN, size, sha256}, {OTA, END}, {OTA, ABORT}. The image itself arrives as
     binary frames on the OTA data characteristic (drained in the main loop, see ota.py)."""
@@ -416,9 +443,9 @@ def log_reading(state, sht, sdi, bat):
         log("battery error: %r" % e)
         batt = None
     air = read_air(sht)
-    vals = take_measurement(sdi)
-    more = datalog.record(state, stamp, vals, air, batt)
-    log("logged reading %d/%d: %s" % (state["done"], state["count"], vals))
+    sid, raw = take_log_measurement(sdi)
+    more = datalog.record(state, stamp, sid, SENSOR_ADDR, raw, air, batt)
+    log("logged reading %d/%d: %s %s" % (state["done"], state["count"], sid, raw))
     return more
 
 
@@ -624,15 +651,15 @@ def main():
                 machine.reset()                 # hard reset: boots the new image
 
             if LOG_REQUEST:
-                # {MOD,L,count,duration}: first reading now, then sleep between readings
-                count, duration = LOG_REQUEST
+                # {MOD,L,log_id,zone_id,count,duration}: first reading now, then sleep between readings
+                log_id, zone_id, count, duration = LOG_REQUEST
                 LOG_REQUEST = None
                 if standby:
                     wake()
                 draw_message(d, *LOG_STARTED)
                 t_shown = time.ticks_ms()
-                state = datalog.start(count, duration)
-                log("logging started: %d readings over %d s" % (count, duration))
+                state = datalog.start(log_id, zone_id, count, duration)
+                log("logging started: %s / %s, %d readings over %d s" % (log_id, zone_id, count, duration))
                 if log_reading(state, sht, sdi, bat):
                     # keep the message up LOG_STARTED_MS in total (also lets the reply go out)
                     left = LOG_STARTED_MS - time.ticks_diff(time.ticks_ms(), t_shown)

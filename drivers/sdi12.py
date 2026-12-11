@@ -70,6 +70,7 @@ class SDI12:
         self._buf = bytearray(_BUF_SIZE)
         self._mv = memoryview(self._buf)
         self._uart = None
+        self.raw_data = None    # the D0!.. answer(s) of the last read_measurement, e.g. "0+12.3-4.5"
         self._open_uart()
 
     # ---- hardware ----
@@ -180,10 +181,17 @@ class SDI12:
             return r
         return None
 
-    def identify(self, addr="0"):
-        """'aI!' -> dict(sdi_version, vendor, model, version, extra) or None."""
+    def identify_raw(self, addr="0"):
+        """'aI!' -> the sensor's full answer, e.g. '014AcclimaTR315H2.690070752', or None."""
         r = self.command(addr + "I!")
         if r is None or len(r) < 20 or r[0] != addr:
+            return None
+        return r
+
+    def identify(self, addr="0"):
+        """'aI!' -> dict(sdi_version, vendor, model, version, extra) or None."""
+        r = self.identify_raw(addr)
+        if r is None:
             return None
         return {
             "sdi_version": r[1:3],
@@ -208,6 +216,7 @@ class SDI12:
         r = self.command(addr + "D" + str(index) + "!")
         if r is None or r[0] != addr:
             return None
+        self.raw_data = r if index == 0 else self.raw_data + r[1:]
         try:
             return _parse_values(r)
         except ValueError:
@@ -227,6 +236,7 @@ class SDI12:
 
         Blocks for the sensor-reported measurement time.
         """
+        self.raw_data = None
         r = self.start_measurement(addr, concurrent)
         if r is None:
             return None

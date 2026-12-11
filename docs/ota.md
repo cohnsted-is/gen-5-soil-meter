@@ -25,7 +25,7 @@ board needs two app slots. MicroPython ships OTA tables only for 4 MB and 8 MB f
 | ota_1 | app | 0x310000 | 3 MB |
 | vfs | data (fat) | 0x610000 | 0x9F0000 (~9.9 MB) |
 
-`vfs` is MicroPython's filesystem (settings.json, log.csv). **Check before the first flash** (see below)
+`vfs` is MicroPython's filesystem (settings.json, log files). **Check before the first flash** (see below)
 that this matches what MicroPython 1.30 expects for its filesystem partition.
 
 Rollback is on (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`, already in MicroPython's `sdkconfig.base`).
@@ -42,7 +42,7 @@ Rollback is on (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`, already in MicroPytho
    `dist/micropython.bin` (app only). The firmware (everything in `manifest.py`) is frozen into it.
 4. **Flash the combined image once over USB:**
    `esptool --chip esp32s3 -p COM5 -b 460800 write_flash -z 0x0 dist/firmware.bin`
-   This **erases the filesystem**: settings.json and log.csv are gone (settings fall back to defaults).
+   This **erases the filesystem**: settings.json and the log files are gone (settings fall back to defaults).
 5. Boot, check `{FWV}` over BLE, then try an update (below).
 
 Because the firmware is frozen, `deploy.ps1` is no longer how code gets onto a production board; it
