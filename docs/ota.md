@@ -1,7 +1,9 @@
 # Over-the-air (OTA) firmware updates
 
 **Status: a full update has run on the board** (PC over BLE, `ota_0` -> `ota_1`, survives a reset, i.e. the
-rollback was cancelled). Not yet tested: rollback with a bad image, an update from the phone, a low battery.
+rollback was cancelled). Rollback tested: a crashing image (5.1.1.CRASH) was installed over BLE and the board came back on the
+previous slot (5.1.1.UPDATE, `ota_0`) within 20 s; `ota_1` still holds the crashing image. Not yet tested:
+an update from the phone, a low battery, an interrupted transfer.
 Older note, partly out of date: prepared offline, nothing of this had run on the board. The firmware side (`ota.py`,
 `{OTA, ...}` commands in `main.py`) is host-tested against a fake partition (`tools/test_ota_host.py`).
 The build files (`build/`, `tools/build_firmware.sh`) and the PC/Web Bluetooth push tools
@@ -123,6 +125,10 @@ update, send the image deflate-compressed, or update only the changed part.
   Those eFuse steps are irreversible and not done here. At minimum require a bonded BLE connection.
 - Verify on the bench: the vfs partition entry, the board variant files, that `micropython.bin` fits
   in 3 MB, the real chunk speed over BLE, rollback by sending an image that crashes at start.
+- **Rollback only on a reset.** The bootloader rolls back when a not-yet-validated image resets. `main.py` catches an
+  uncaught Python exception, shows it on the display and stops at the REPL *without* a reset, so a new image
+  that fails that way would sit there until a power cycle. Consider resetting after the error screen while the
+  image is still unvalidated (a hard crash, as in the 5.1.1.CRASH test, does roll back by itself).
 - `ota_push.py` and `ota_web.html` are untested on hardware (the protocol itself is host-tested with lost
   frames, lost acks and joined frames in `tools/test_ota_host.py`); the mobile app has to implement the
   same sequence. Whether Windows/Android negotiate the 247-byte MTU and which connection interval they

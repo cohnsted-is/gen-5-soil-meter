@@ -72,7 +72,8 @@ the SHT40 (air temp/RH), shows the values on the OLED, and answers text commands
     app must implement the same protocol.
   - Status: host-tested (`python tools/test_ota_host.py`) and run on the board: custom build flashed (`dist/`), `--test`
     transfer and a real update via `ota_push.py` work (~15.5 KB/s, ~2 min for 1.8 MB, `ota_0` -> `ota_1`, still `ota_1`
-    after a reset). Not tested: rollback with a bad image, update from the phone app, low battery refusal.
+    after a reset); rollback verified: a crashing image sent over BLE was written, booted, and the board ended up
+    on the previous slot again. Not tested: update from the phone app, low battery refusal, an interrupted transfer.
     Open: authenticity (Secure Boot v2 / flash encryption, undecided).
 - `drivers/` – `sdi12`, `sht40`, `battery`, `keypad`, `ssd1306`, `ble`, plus the planned `sharp_lcd`/`backlight`;
   `icons.py` names the glyphs of the `special_characters` icon font; `times_*`/`roboto_slab_*` are fonts.
